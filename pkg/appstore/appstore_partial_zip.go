@@ -33,14 +33,20 @@ type versionMetadata struct {
 }
 
 // rangeReaderReadAhead is the minimum size of a remote read. archive/zip parses the central
-// directory through a 4 KiB bufio.Reader, and every request made through the Store client
-// runs in the emulator, so each miss reads ahead and later reads are served from memory.
+// directory through a 4 KiB bufio.Reader, so each miss reads ahead and later reads are served
+// from memory.
 const rangeReaderReadAhead int64 = 1 << 20
 
+// ipaTailProbeBytes is the suffix range fetched when opening a remote IPA for
+// metadata inspection. It typically captures both the total size (from
+// Content-Range) and the entire ZIP EOCD + central directory in a single request.
+const ipaTailProbeBytes int64 = 256 << 10
+
 type httpRangeReaderAt struct {
-	client apphttp.Client[interface{}]
-	url    string
-	size   int64
+	client    apphttp.Client[interface{}]
+	url       string
+	size      int64
+	readAhead int64
 
 	mu          sync.Mutex
 	windowStart int64
@@ -58,9 +64,60 @@ func newHTTPRangeReaderAt(client apphttp.Client[interface{}], url string) (*http
 	}
 
 	return &httpRangeReaderAt{
-		client: client,
-		url:    url,
-		size:   size,
+		client:    client,
+		url:       url,
+		size:      size,
+		readAhead: rangeReaderReadAhead,
+	}, size, nil
+}
+
+// newIPATailRangeReaderAt attempts to fetch the tail of the remote IPA with a
+// single suffix-range request so archive/zip can read EOCD and the central
+// directory without extra round trips. Servers that reject suffix ranges fall
+// back to newHTTPRangeReaderAt.
+func newIPATailRangeReaderAt(client apphttp.Client[interface{}], url string) (*httpRangeReaderAt, int64, error) {
+	if url == "" {
+		return nil, 0, errors.New("url is empty")
+	}
+
+	req, err := client.NewRequest("GET", url, nil)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to create request: %w", err)
+	}
+
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("Range", fmt.Sprintf("bytes=-%d", ipaTailProbeBytes))
+
+	res, err := client.Do(req)
+	if err != nil {
+		return newHTTPRangeReaderAt(client, url)
+	}
+
+	if res != nil && res.Body != nil {
+		defer res.Body.Close()
+	}
+
+	if res.StatusCode != http.StatusPartialContent {
+		return newHTTPRangeReaderAt(client, url)
+	}
+
+	start, end, size, err := parseContentRange(res.Header.Get("Content-Range"))
+	if err != nil || end != size-1 || end-start+1 > ipaTailProbeBytes {
+		return newHTTPRangeReaderAt(client, url)
+	}
+
+	data := make([]byte, end-start+1)
+	if _, err := io.ReadFull(res.Body, data); err != nil {
+		return newHTTPRangeReaderAt(client, url)
+	}
+
+	return &httpRangeReaderAt{
+		client:      client,
+		url:         url,
+		size:        size,
+		readAhead:   rangeReaderReadAhead,
+		windowStart: start,
+		window:      data,
 	}, size, nil
 }
 
@@ -153,7 +210,12 @@ func (r *httpRangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	var readErr error
 
 	if off < r.windowStart || end > r.windowStart+int64(len(r.window)) {
-		fetchEnd := off + min(max(int64(len(p)), rangeReaderReadAhead), r.size-off)
+		readAhead := r.readAhead
+		if readAhead <= 0 {
+			readAhead = rangeReaderReadAhead
+		}
+
+		fetchEnd := off + min(max(int64(len(p)), readAhead), r.size-off)
 
 		window, readErr = r.fetch(off, fetchEnd-1)
 		windowStart = off
@@ -221,7 +283,7 @@ func (r *httpRangeReaderAt) fetch(start, stop int64) ([]byte, error) {
 }
 
 func (t *appstore) readVersionMetadataFromIPA(url string) (versionMetadata, error) {
-	reader, size, err := newHTTPRangeReaderAt(t.httpClient, url)
+	reader, size, err := newIPATailRangeReaderAt(t.httpClient, url)
 	if err != nil {
 		return versionMetadata{}, err
 	}
@@ -235,6 +297,13 @@ func (t *appstore) readVersionMetadataFromIPA(url string) (versionMetadata, erro
 		if !isMainAppInfoPlist(file.Name) {
 			continue
 		}
+
+		// Bound the Info.plist fetch to the local header + compressed payload
+		// instead of pulling a full 1 MiB read-ahead window.
+		reader.mu.Lock()
+		expected := int64(file.CompressedSize64) + int64(len(file.Name)) + 4096
+		reader.readAhead = min(rangeReaderReadAhead, max(expected, 16<<10))
+		reader.mu.Unlock()
 
 		metadata, err := readVersionMetadataFromInfoPlist(file)
 		if err != nil {

@@ -227,10 +227,22 @@ var _ = Describe("AppStore (preferred kbsync download)", func() {
 			Expect(actual).To(Equal(success))
 			Expect(resolved).To(Equal(platform))
 		},
-		Entry("iPhone", PlatformIPhone), Entry("iPad", PlatformIPad), Entry("macOS", PlatformMacOS),
+		Entry("iPhone", PlatformIPhone), Entry("iPad", PlatformIPad),
 		Entry("tvOS", PlatformAppleTV), Entry("visionOS", PlatformVisionOS),
 		Entry("watchOS", PlatformWatchOS),
 	)
+
+	It("skips ent/download and uses volumeStore directly for macOS", func() {
+		downloads.EXPECT().Send(gomock.Any()).Do(func(req http.Request) {
+			Expect(req.URL).To(ContainSubstring("volumeStoreDownloadProduct"))
+			Expect(req.Payload.(*http.XMLPayload).Content).To(HaveKeyWithValue("externalVersionId", versionID))
+		}).Return(success, nil)
+		actual, resolved, err := store.sendDownloadProduct(context.Background(), account, app, guid, versionID, PlatformMacOS)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(actual).To(Equal(success))
+		Expect(resolved).To(Equal(PlatformMacOS))
+		Expect(generated).To(BeZero())
+	})
 
 	It("pins the iOS offer before trying ent/download", func() {
 		gomock.InOrder(
@@ -248,7 +260,7 @@ var _ = Describe("AppStore (preferred kbsync download)", func() {
 		Expect(platform).To(Equal(PlatformIPhone))
 	})
 
-	It("pins the native Mac offer before trying ent/download for a universal app", func() {
+	It("pins the native Mac offer before requesting volumeStore for a universal app", func() {
 		pages := http.NewMockClient[[]byte](gomock.NewController(GinkgoT()))
 		store.storefrontClient = pages
 		account.StoreFront = "143443-2,34"
@@ -258,9 +270,8 @@ var _ = Describe("AppStore (preferred kbsync download)", func() {
 		}
 		gomock.InOrder(
 			pages.EXPECT().Send(gomock.Any()).Return(http.Result[[]byte]{StatusCode: gohttp.StatusOK, Data: macVersionPage(karingMacConfiguration)}, nil),
-			bags.EXPECT().Send(gomock.Any()).Return(http.Result[bagResult]{StatusCode: gohttp.StatusOK, Data: bag}, nil),
 			downloads.EXPECT().Send(gomock.Any()).Do(func(req http.Request) {
-				Expect(req.URL).To(Equal(testEntDownloadEndpoint + "?guid=" + guid))
+				Expect(req.URL).To(ContainSubstring("volumeStoreDownloadProduct"))
 				Expect(req.Payload.(*http.XMLPayload).Content).To(HaveKeyWithValue("externalVersionId", "876660716"))
 			}).Return(success, nil),
 		)
@@ -268,6 +279,7 @@ var _ = Describe("AppStore (preferred kbsync download)", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(actual).To(Equal(success))
 		Expect(platform).To(Equal(PlatformMacOS))
+		Expect(generated).To(BeZero())
 	})
 
 	It("uses ent/download when listing versions", func() {
