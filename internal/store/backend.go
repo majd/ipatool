@@ -21,12 +21,16 @@ import (
 	apphttp "github.com/majd/ipatool/v2/pkg/http"
 )
 
+const maxIdleRuntimes = 4
+
 type Backend struct {
 	jar           http.CookieJar
 	macAddress    func() (string, error)
 	mu            sync.Mutex
 	image         []byte
 	bag           map[string]any
+	poolMu        sync.Mutex
+	pool          []*emulator.Runtime
 	transport     *http.Transport
 	authTransport *http.Transport
 }
@@ -71,7 +75,7 @@ func (e *executor) Send(request apphttp.Request, body []byte) (*http.Response, e
 			direct.Header.Set("User-Agent", apphttp.DefaultUserAgent)
 		}
 
-		return e.backend.requestTransport(emulator.Request{Operation: "authenticate", Timeout: request.Timeout})(direct)
+		return e.backend.requestTransport(emulator.Request{Operation: "bag-direct", Timeout: request.Timeout})(direct)
 	}
 
 	input := emulator.Request{URL: request.URL, Method: request.Method, Operation: e.operation, Format: string(request.ResponseFormat), Timeout: request.Timeout, Body: body, Headers: make(http.Header), NoRedirects: request.NoRedirects, Raw: request.ResponseFormat == apphttp.ResponseFormatRaw}
@@ -99,7 +103,7 @@ func (e *executor) Do(request *http.Request) (*http.Response, error) {
 	}
 
 	if e.operation == "sap" {
-		return e.backend.requestTransport(emulator.Request{Operation: "authenticate"})(request)
+		return e.backend.requestTransport(emulator.Request{Operation: "sap"})(request)
 	}
 
 	var body []byte
@@ -149,24 +153,105 @@ func (b *Backend) hardware(parameters map[string]any) ([]byte, error) {
 }
 
 func (b *Backend) prepare(ctx context.Context) ([]byte, profile.Data, error) {
-	prepared, err := profile.Load(ctx)
-	if err != nil {
-		return nil, profile.Data{}, fmt.Errorf("load Store runtime: %w", err)
-	}
-
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	image := b.image
+	b.mu.Unlock()
 
-	if b.image == nil {
-		bundle, err := assets.Load(ctx)
+	if image != nil {
+		prepared, err := profile.Load(ctx)
 		if err != nil {
 			return nil, profile.Data{}, fmt.Errorf("load Store runtime: %w", err)
 		}
 
-		b.image = bundle.AppleMediaServices
+		return image, prepared, nil
 	}
 
-	return b.image, prepared, nil
+	type assetResult struct {
+		data []byte
+		err  error
+	}
+
+	assetCh := make(chan assetResult, 1)
+
+	go func() {
+		bundle, err := assets.LoadAppleMediaServices(ctx)
+		assetCh <- assetResult{data: bundle.AppleMediaServices, err: err}
+	}()
+
+	prepared, profileErr := profile.Load(ctx)
+	assetRes := <-assetCh
+
+	if profileErr != nil {
+		return nil, profile.Data{}, fmt.Errorf("load Store runtime: %w", profileErr)
+	}
+
+	if assetRes.err != nil {
+		return nil, profile.Data{}, fmt.Errorf("load Store runtime: %w", assetRes.err)
+	}
+
+	b.mu.Lock()
+	if b.image == nil {
+		b.image = assetRes.data
+	}
+
+	image = b.image
+	b.mu.Unlock()
+
+	return image, prepared, nil
+}
+
+func (b *Backend) acquireRuntime(ctx context.Context, operation string) (*emulator.Runtime, error) {
+	if operation != "authenticate" {
+		b.poolMu.Lock()
+		if n := len(b.pool); n > 0 {
+			guest := b.pool[n-1]
+			b.pool[n-1] = nil
+			b.pool = b.pool[:n-1]
+			b.poolMu.Unlock()
+
+			guest.SetContext(ctx)
+
+			return guest, nil
+		}
+		b.poolMu.Unlock()
+	}
+
+	image, prepared, err := b.prepare(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("prepare Store framework: %w", err)
+	}
+
+	guest, err := emulator.OpenVerified(ctx, image, prepared)
+	if err != nil {
+		return nil, fmt.Errorf("open Store framework: %w", err)
+	}
+
+	return guest, nil
+}
+
+func (b *Backend) releaseRuntime(guest *emulator.Runtime, operation string, failed bool) {
+	if guest == nil {
+		return
+	}
+
+	if failed || operation == "authenticate" || operation == "purchase" || guest.ShouldDiscard() {
+		_ = guest.Close()
+
+		return
+	}
+
+	guest.ResetForReuse()
+
+	b.poolMu.Lock()
+	if len(b.pool) < maxIdleRuntimes {
+		b.pool = append(b.pool, guest)
+		b.poolMu.Unlock()
+
+		return
+	}
+	b.poolMu.Unlock()
+
+	_ = guest.Close()
 }
 
 func (b *Backend) execute(ctx context.Context, input emulator.Request) (*http.Response, error) {
@@ -211,17 +296,16 @@ func (b *Backend) execute(ctx context.Context, input emulator.Request) (*http.Re
 
 	input.Bag = bag
 
-	image, prepared, err := b.prepare(ctx)
+	guest, err := b.acquireRuntime(ctx, input.Operation)
 	if err != nil {
-		return nil, fmt.Errorf("prepare Store framework: %w", err)
+		return nil, err
 	}
 
-	guest, err := emulator.Open(ctx, image, prepared)
-	if err != nil {
-		return nil, fmt.Errorf("open Store framework: %w", err)
-	}
+	failed := true
 
-	defer guest.Close()
+	defer func() {
+		b.releaseRuntime(guest, input.Operation, failed)
+	}()
 
 	input.Transport = b.requestTransport(input)
 
@@ -229,6 +313,8 @@ func (b *Backend) execute(ctx context.Context, input emulator.Request) (*http.Re
 	if err != nil {
 		return nil, fmt.Errorf("store request: %w", err)
 	}
+
+	failed = false
 
 	if input.Stream {
 		return response, nil
@@ -281,10 +367,20 @@ func (b *Backend) execute(ctx context.Context, input emulator.Request) (*http.Re
 	return response, nil
 }
 
-// CloseIdleConnections releases pooled sockets without interrupting active streams.
+// CloseIdleConnections releases pooled sockets and idle guest runtimes
+// without interrupting active streams.
 func (b *Backend) CloseIdleConnections() {
 	b.transport.CloseIdleConnections()
 	b.authTransport.CloseIdleConnections()
+
+	b.poolMu.Lock()
+	idle := b.pool
+	b.pool = nil
+	b.poolMu.Unlock()
+
+	for _, guest := range idle {
+		_ = guest.Close()
+	}
 }
 
 // Each request owns its timeout; compatible requests share only the connection pool.

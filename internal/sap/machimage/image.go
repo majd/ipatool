@@ -61,10 +61,10 @@ func Open(name string, input []byte) (*Image, error) {
 		return nil, fmt.Errorf("open %s: %w", name, err)
 	}
 
-	return openImage(name, data, nil)
+	return openImage(name, data, nil, nil)
 }
 
-func openImage(name string, data []byte, modified map[uint64][]byte) (*Image, error) {
+func openImage(name string, data []byte, modified map[uint64][]byte, digest *[sha256.Size]byte) (*Image, error) {
 	image := &Image{name: name, data: data, modified: modified}
 
 	var reader io.ReaderAt = bytes.NewReader(data)
@@ -80,7 +80,12 @@ func openImage(name string, data []byte, modified map[uint64][]byte) (*Image, er
 	var cached bool
 
 	if modified != nil {
-		key = sha256.Sum256(data)
+		if digest != nil {
+			key = *digest
+		} else {
+			key = sha256.Sum256(data)
+		}
+
 		preparation, cached = imagePreparations.get(key)
 	}
 
