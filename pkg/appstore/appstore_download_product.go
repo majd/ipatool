@@ -48,9 +48,12 @@ func (t *appstore) sendDownloadProduct(ctx context.Context, acc Account, app App
 	// Prefer ent/download when its generator and bag endpoint are available.
 	// Keep the fetched bag for the legacy chain if this attempt cannot serve
 	// the requested app; asset, network, and response failures can fall back.
+	// Skip ent/download for macOS: DownloadDispatch returns HTTP 403 for Mac
+	// packages, which would otherwise trigger an expensive kbsync regeneration
+	// and invalidate the cached iOS kbsync before falling back to volumeStore.
 	var bag *urlBag
 
-	if t.kbsyncGenerator != nil {
+	if t.kbsyncGenerator != nil && platform != PlatformMacOS {
 		fetched, err := t.fetchURLBag(guid)
 		if err == nil {
 			bag = &fetched
