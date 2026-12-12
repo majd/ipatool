@@ -47,23 +47,34 @@ var (
 	errEngineClosed = errors.New("unicorn engine is closed")
 )
 
+const is64Bit = ^uintptr(0)>>32 != 0
+
 type api struct {
-	version  func(*uint32, *uint32) uint32
-	open     func(int32, int32, *uintptr) int32
-	close    func(uintptr) int32
-	query    func(uintptr, int32, *uint64) int32
-	ctl      func(uintptr, uint32, uint32) int32
-	strerror func(int32) string
-	memMap   func(uintptr, uint64, uint64, uint32) int32
-	memUnmap func(uintptr, uint64, uint64) int32
-	memRead  func(uintptr, uint64, unsafe.Pointer, uint64) int32
-	memWrite func(uintptr, uint64, unsafe.Pointer, uint64) int32
-	regRead  func(uintptr, int32, unsafe.Pointer) int32
-	regWrite func(uintptr, int32, unsafe.Pointer) int32
-	emuStart func(uintptr, uint64, uint64, uint64, uint64) int32
-	emuStop  func(uintptr) int32
-	hookAdd  func(uintptr, *uintptr, int32, uintptr, uintptr, uint64, uint64) int32
-	hookDel  func(uintptr, uintptr) int32
+	version    func(*uint32, *uint32) uint32
+	open       func(int32, int32, *uintptr) int32
+	close      func(uintptr) int32
+	query      func(uintptr, int32, *uint64) int32
+	ctl        func(uintptr, uint32, uint32) int32
+	strerror   func(int32) string
+	memMap     func(uintptr, uint64, uint64, uint32) int32
+	memUnmap   func(uintptr, uint64, uint64) int32
+	memRead    func(uintptr, uint64, unsafe.Pointer, uint64) int32
+	memWrite   func(uintptr, uint64, unsafe.Pointer, uint64) int32
+	regRead    func(uintptr, int32, unsafe.Pointer) int32
+	regWrite   func(uintptr, int32, unsafe.Pointer) int32
+	emuStart   func(uintptr, uint64, uint64, uint64, uint64) int32
+	emuStop    func(uintptr) int32
+	hookAdd    func(uintptr, *uintptr, int32, uintptr, uintptr, uint64, uint64) int32
+	hookDel    func(uintptr, uintptr) int32
+	fnQuery    uintptr
+	fnMemMap   uintptr
+	fnMemUnmap uintptr
+	fnMemRead  uintptr
+	fnMemWrite uintptr
+	fnRegRead  uintptr
+	fnRegWrite uintptr
+	fnEmuStart uintptr
+	fnEmuStop  uintptr
 }
 
 type Engine struct {
@@ -193,36 +204,60 @@ func (e *Engine) register(handle uintptr) {
 	purego.RegisterLibFunc(&e.api.emuStop, handle, "uc_emu_stop")
 	purego.RegisterLibFunc(&e.api.hookAdd, handle, "uc_hook_add")
 	purego.RegisterLibFunc(&e.api.hookDel, handle, "uc_hook_del")
+
+	if is64Bit {
+		e.api.fnQuery = resolveSymbol(handle, "uc_query")
+		e.api.fnMemMap = resolveSymbol(handle, "uc_mem_map")
+		e.api.fnMemUnmap = resolveSymbol(handle, "uc_mem_unmap")
+		e.api.fnMemRead = resolveSymbol(handle, "uc_mem_read")
+		e.api.fnMemWrite = resolveSymbol(handle, "uc_mem_write")
+		e.api.fnRegRead = resolveSymbol(handle, "uc_reg_read")
+		e.api.fnRegWrite = resolveSymbol(handle, "uc_reg_write")
+		e.api.fnEmuStart = resolveSymbol(handle, "uc_emu_start")
+		e.api.fnEmuStop = resolveSymbol(handle, "uc_emu_stop")
+	}
 }
 
 func (e *Engine) MemMap(address, size uint64) error {
-	handle, done, err := e.beginOperation()
+	handle, err := e.beginOp()
 	if err != nil {
 		return err
 	}
 
-	defer done()
+	defer e.active.Done()
+
+	if e.api.fnMemMap != 0 {
+		code, _, _ := purego.SyscallN(e.api.fnMemMap, handle, uintptr(address), uintptr(size), protAll)
+
+		return e.err(int32(code))
+	}
 
 	return e.err(e.api.memMap(handle, address, size, protAll))
 }
 
 func (e *Engine) MemUnmap(address, size uint64) error {
-	handle, done, err := e.beginOperation()
+	handle, err := e.beginOp()
 	if err != nil {
 		return err
 	}
 
-	defer done()
+	defer e.active.Done()
+
+	if e.api.fnMemUnmap != 0 {
+		code, _, _ := purego.SyscallN(e.api.fnMemUnmap, handle, uintptr(address), uintptr(size))
+
+		return e.err(int32(code))
+	}
 
 	return e.err(e.api.memUnmap(handle, address, size))
 }
 
 func (e *Engine) MemRead(address, size uint64) ([]byte, error) {
-	handle, done, err := e.beginOperation()
+	handle, err := e.beginOp()
 	if err != nil {
 		return nil, err
 	}
-	defer done()
+	defer e.active.Done()
 
 	if err := e.checkMemory(address, size); err != nil {
 		return nil, err
@@ -233,17 +268,24 @@ func (e *Engine) MemRead(address, size uint64) ([]byte, error) {
 		return data, nil
 	}
 
+	if e.api.fnMemRead != 0 {
+		code, _, _ := purego.SyscallN(e.api.fnMemRead, handle, uintptr(address), uintptr(unsafe.Pointer(&data[0])), uintptr(size))
+		runtime.KeepAlive(data)
+
+		return data, e.err(int32(code))
+	}
+
 	err = e.err(e.api.memRead(handle, address, unsafe.Pointer(&data[0]), size))
 
 	return data, err
 }
 
 func (e *Engine) MemReadInto(data []byte, address uint64) error {
-	handle, done, err := e.beginOperation()
+	handle, err := e.beginOp()
 	if err != nil {
 		return err
 	}
-	defer done()
+	defer e.active.Done()
 
 	if len(data) == 0 {
 		return nil
@@ -251,17 +293,24 @@ func (e *Engine) MemReadInto(data []byte, address uint64) error {
 
 	if err := e.checkMemory(address, uint64(len(data))); err != nil {
 		return err
+	}
+
+	if e.api.fnMemRead != 0 {
+		code, _, _ := purego.SyscallN(e.api.fnMemRead, handle, uintptr(address), uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)))
+		runtime.KeepAlive(data)
+
+		return e.err(int32(code))
 	}
 
 	return e.err(e.api.memRead(handle, address, unsafe.Pointer(&data[0]), uint64(len(data))))
 }
 
 func (e *Engine) MemWrite(address uint64, data []byte) error {
-	handle, done, err := e.beginOperation()
+	handle, err := e.beginOp()
 	if err != nil {
 		return err
 	}
-	defer done()
+	defer e.active.Done()
 
 	if len(data) == 0 {
 		return nil
@@ -271,63 +320,100 @@ func (e *Engine) MemWrite(address uint64, data []byte) error {
 		return err
 	}
 
+	if e.api.fnMemWrite != 0 {
+		code, _, _ := purego.SyscallN(e.api.fnMemWrite, handle, uintptr(address), uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)))
+		runtime.KeepAlive(data)
+
+		return e.err(int32(code))
+	}
+
 	return e.err(e.api.memWrite(handle, address, unsafe.Pointer(&data[0]), uint64(len(data))))
 }
 
 func (e *Engine) RegRead(register int) (uint64, error) {
-	handle, done, err := e.beginOperation()
+	handle, err := e.beginOp()
 	if err != nil {
 		return 0, err
 	}
-	defer done()
+	defer e.active.Done()
 
 	var value uint64
+
+	if e.api.fnRegRead != 0 {
+		code, _, _ := purego.SyscallN(e.api.fnRegRead, handle, uintptr(uint32(register)), uintptr(unsafe.Pointer(&value)))
+		runtime.KeepAlive(&value)
+
+		return value, e.err(int32(code))
+	}
+
 	err = e.err(e.api.regRead(handle, int32(register), unsafe.Pointer(&value)))
 
 	return value, err
 }
 
 func (e *Engine) RegWrite(register int, value uint64) error {
-	handle, done, err := e.beginOperation()
+	handle, err := e.beginOp()
 	if err != nil {
 		return err
 	}
 
-	defer done()
+	defer e.active.Done()
+
+	if e.api.fnRegWrite != 0 {
+		code, _, _ := purego.SyscallN(e.api.fnRegWrite, handle, uintptr(uint32(register)), uintptr(unsafe.Pointer(&value)))
+		runtime.KeepAlive(&value)
+
+		return e.err(int32(code))
+	}
 
 	return e.err(e.api.regWrite(handle, int32(register), unsafe.Pointer(&value)))
 }
 
 func (e *Engine) RegRead128(register int) ([16]byte, error) {
-	handle, done, err := e.beginOperation()
+	handle, err := e.beginOp()
 	if err != nil {
 		return [16]byte{}, err
 	}
-	defer done()
+	defer e.active.Done()
 
 	var value [16]byte
+
+	if e.api.fnRegRead != 0 {
+		code, _, _ := purego.SyscallN(e.api.fnRegRead, handle, uintptr(uint32(register)), uintptr(unsafe.Pointer(&value[0])))
+		runtime.KeepAlive(&value)
+
+		return value, e.err(int32(code))
+	}
+
 	err = e.err(e.api.regRead(handle, int32(register), unsafe.Pointer(&value[0])))
 
 	return value, err
 }
 
 func (e *Engine) RegWrite128(register int, value [16]byte) error {
-	handle, done, err := e.beginOperation()
+	handle, err := e.beginOp()
 	if err != nil {
 		return err
 	}
-	defer done()
+	defer e.active.Done()
+
+	if e.api.fnRegWrite != 0 {
+		code, _, _ := purego.SyscallN(e.api.fnRegWrite, handle, uintptr(uint32(register)), uintptr(unsafe.Pointer(&value[0])))
+		runtime.KeepAlive(&value)
+
+		return e.err(int32(code))
+	}
 
 	return e.err(e.api.regWrite(handle, int32(register), unsafe.Pointer(&value[0])))
 }
 
 func (e *Engine) Start(begin, end uint64) error {
-	handle, done, err := e.beginOperation()
+	handle, err := e.beginOp()
 	if err != nil {
 		return err
 	}
 
-	defer done()
+	defer e.active.Done()
 
 	if err := e.executionError(nil); err != nil {
 		return err
@@ -335,6 +421,12 @@ func (e *Engine) Start(begin, end uint64) error {
 
 	doneEmulation := engineClock.beginEmulation()
 	defer doneEmulation()
+
+	if e.api.fnEmuStart != 0 {
+		code, _, _ := purego.SyscallN(e.api.fnEmuStart, handle, uintptr(begin), uintptr(end), 0, 0)
+
+		return e.executionError(e.err(int32(code)))
+	}
 
 	return e.executionError(e.err(e.api.emuStart(handle, begin, end, 0, 0)))
 }
@@ -349,12 +441,12 @@ func (e *Engine) StartBounded(begin, end uint64, timeout time.Duration, instruct
 		microseconds = 1
 	}
 
-	handle, done, err := e.beginOperation()
+	handle, err := e.beginOp()
 	if err != nil {
 		return err
 	}
 
-	defer done()
+	defer e.active.Done()
 
 	if err := e.executionError(nil); err != nil {
 		return err
@@ -363,12 +455,34 @@ func (e *Engine) StartBounded(begin, end uint64, timeout time.Duration, instruct
 	doneEmulation := engineClock.beginEmulation()
 	defer doneEmulation()
 
-	if err := e.executionError(e.err(e.api.emuStart(handle, begin, end, microseconds, instructionLimit))); err != nil {
+	var startCode int32
+
+	if e.api.fnEmuStart != 0 {
+		code, _, _ := purego.SyscallN(e.api.fnEmuStart, handle, uintptr(begin), uintptr(end), uintptr(microseconds), uintptr(instructionLimit))
+		startCode = int32(code)
+	} else {
+		startCode = e.api.emuStart(handle, begin, end, microseconds, instructionLimit)
+	}
+
+	if err := e.executionError(e.err(startCode)); err != nil {
 		return err
 	}
 
-	var timedOut uint64
-	if err := e.err(e.api.query(handle, queryTimeout, &timedOut)); err != nil {
+	var (
+		timedOut  uint64
+		queryCode int32
+	)
+
+	if e.api.fnQuery != 0 {
+		code, _, _ := purego.SyscallN(e.api.fnQuery, handle, queryTimeout, uintptr(unsafe.Pointer(&timedOut)))
+		runtime.KeepAlive(&timedOut)
+
+		queryCode = int32(code)
+	} else {
+		queryCode = e.api.query(handle, queryTimeout, &timedOut)
+	}
+
+	if err := e.err(queryCode); err != nil {
 		return fmt.Errorf("query Unicorn timeout: %w", err)
 	}
 
@@ -380,12 +494,18 @@ func (e *Engine) StartBounded(begin, end uint64, timeout time.Duration, instruct
 }
 
 func (e *Engine) Stop() error {
-	handle, done, err := e.beginOperation()
+	handle, err := e.beginOp()
 	if err != nil {
 		return err
 	}
 
-	defer done()
+	defer e.active.Done()
+
+	if e.api.fnEmuStop != 0 {
+		code, _, _ := purego.SyscallN(e.api.fnEmuStop, handle)
+
+		return e.err(int32(code))
+	}
 
 	return e.err(e.api.emuStop(handle))
 }
@@ -445,21 +565,32 @@ func (e *Engine) Close() error {
 	return closeErr
 }
 
-func (e *Engine) beginOperation() (uintptr, func(), error) {
+func (e *Engine) beginOp() (uintptr, error) {
 	if e == nil {
-		return 0, nil, errEngineClosed
+		return 0, errEngineClosed
 	}
 
 	e.stateMu.Lock()
-	defer e.stateMu.Unlock()
-
 	if e.closing || e.handle == 0 {
-		return 0, nil, errEngineClosed
+		e.stateMu.Unlock()
+
+		return 0, errEngineClosed
 	}
 
 	e.active.Add(1)
+	handle := e.handle
+	e.stateMu.Unlock()
 
-	return e.handle, e.active.Done, nil
+	return handle, nil
+}
+
+func (e *Engine) beginOperation() (uintptr, func(), error) {
+	handle, err := e.beginOp()
+	if err != nil {
+		return 0, nil, err
+	}
+
+	return handle, e.active.Done, nil
 }
 
 func (e *Engine) err(code int32) error {

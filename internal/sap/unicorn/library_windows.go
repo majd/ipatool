@@ -52,3 +52,12 @@ func unloadLibraries(handles []syscall.Handle) error {
 	}
 	return err
 }
+
+func resolveSymbol(handle uintptr, name string) uintptr {
+	addr, err := syscall.GetProcAddress(syscall.Handle(handle), name)
+	if err != nil {
+		return 0
+	}
+
+	return addr
+}
