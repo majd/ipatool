@@ -20,3 +20,12 @@ func openLibrary(ctx context.Context) (library, error) {
 
 	return library{handle: purego.RTLD_DEFAULT, close: func() error { return nil }}, nil
 }
+
+func resolveSymbol(handle uintptr, name string) uintptr {
+	addr, err := purego.Dlsym(handle, name)
+	if err != nil {
+		return 0
+	}
+
+	return addr
+}

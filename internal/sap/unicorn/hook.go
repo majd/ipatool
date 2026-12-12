@@ -29,8 +29,11 @@ type Hook struct {
 	id     uintptr
 }
 
+const fastCodeHookSlots = 2048
+
 var (
 	codeHookID         atomic.Uint64
+	fastCodeHooks      [fastCodeHookSlots]atomic.Pointer[CodeHook]
 	codeHookCallbacks  sync.Map
 	codeHookTrampoline = purego.NewCallback(func(
 		_ purego.CDecl,
@@ -39,6 +42,14 @@ var (
 		size uint32,
 		userData uintptr,
 	) uintptr {
+		if userData < fastCodeHookSlots {
+			if fn := fastCodeHooks[userData].Load(); fn != nil {
+				(*fn)(address, size)
+			}
+
+			return 0
+		}
+
 		callback, ok := codeHookCallbacks.Load(userData)
 		if ok {
 			callback.(CodeHook)(address, size)
@@ -91,11 +102,20 @@ func (e *Engine) addHook(kind int32, trampoline uintptr, begin, end uint64, call
 		id = uintptr(codeHookID.Add(1))
 	}
 
-	codeHookCallbacks.Store(id, callback)
+	if kind == hookCode && id < fastCodeHookSlots {
+		fn := callback.(CodeHook)
+		fastCodeHooks[id].Store(&fn)
+	} else {
+		codeHookCallbacks.Store(id, callback)
+	}
 
 	var hookHandle uintptr
 	if err := e.err(e.api.hookAdd(handle, &hookHandle, kind, trampoline, id, begin, end)); err != nil {
-		codeHookCallbacks.Delete(id)
+		if kind == hookCode && id < fastCodeHookSlots {
+			fastCodeHooks[id].Store(nil)
+		} else {
+			codeHookCallbacks.Delete(id)
+		}
 
 		return nil, err
 	}
@@ -138,6 +158,10 @@ func (h *Hook) Close() error {
 		return err
 	}
 
+	if h.id < fastCodeHookSlots {
+		fastCodeHooks[h.id].Store(nil)
+	}
+
 	codeHookCallbacks.Delete(h.id)
 	engine.hooks.mu.Lock()
 	delete(engine.hooks.ids, h.id)
@@ -155,6 +179,10 @@ func (e *Engine) clearCodeHooks() {
 	defer e.hooks.mu.Unlock()
 
 	for id := range e.hooks.ids {
+		if id < fastCodeHookSlots {
+			fastCodeHooks[id].Store(nil)
+		}
+
 		codeHookCallbacks.Delete(id)
 	}
 
