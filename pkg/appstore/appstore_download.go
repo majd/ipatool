@@ -2,6 +2,7 @@ package appstore
 
 import (
 	"archive/zip"
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -28,14 +29,20 @@ type DownloadInput struct {
 	Progress          *progressbar.ProgressBar
 	ExternalVersionID string
 	Platform          Platform
+	// ApplySinfs injects returned sinfs during the initial IPA patch pass so
+	// callers do not have to rewrite the entire archive a second time.
+	ApplySinfs bool
 }
 
 type DownloadOutput struct {
 	DestinationPath string
 	Sinfs           []Sinf
+	SinfsApplied    bool
 }
 
 func (t *appstore) Download(input DownloadInput) (DownloadOutput, error) {
+	t.prewarmStoreAMD(input.Context)
+
 	macAddr, err := t.machine.MacAddress()
 	if err != nil {
 		return DownloadOutput{}, fmt.Errorf("failed to get mac address: %w", err)
@@ -116,11 +123,54 @@ func (t *appstore) Download(input DownloadInput) (DownloadOutput, error) {
 
 	tmpPath := fmt.Sprintf("%s.tmp", destination)
 
+	var (
+		artwork    []byte
+		artworkErr error
+		artworkCh  chan struct {
+			data []byte
+			err  error
+		}
+		cancelArtwork context.CancelFunc
+	)
+
+	if t.authBackend != nil && item.ArtworkURL != "" {
+		baseCtx := input.Context
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+
+		var artCtx context.Context
+		artCtx, cancelArtwork = context.WithCancel(baseCtx)
+		artworkCh = make(chan struct {
+			data []byte
+			err  error
+		}, 1)
+
+		go func() {
+			data, fetchErr := t.downloadArtwork(artCtx, item.ArtworkURL)
+			artworkCh <- struct {
+				data []byte
+				err  error
+			}{data: data, err: fetchErr}
+		}()
+	}
+
+	abortArtwork := func() {
+		if cancelArtwork != nil {
+			cancelArtwork()
+			<-artworkCh
+		}
+	}
+
 	if err := t.downloadFile(input.Context, item.URL, tmpPath, input.Progress); err != nil {
+		abortArtwork()
+
 		return DownloadOutput{}, fmt.Errorf("failed to download file: %w", err)
 	}
 
 	if err := t.validatePackagePlatform(tmpPath, resolvedPlatform); err != nil {
+		abortArtwork()
+
 		if removeErr := t.os.Remove(tmpPath); removeErr != nil {
 			err = errors.Join(err, fmt.Errorf("failed to remove invalid package: %w", removeErr))
 		}
@@ -128,12 +178,21 @@ func (t *appstore) Download(input DownloadInput) (DownloadOutput, error) {
 		return DownloadOutput{}, fmt.Errorf("failed to validate package platform: %w", err)
 	}
 
-	artwork, err := t.downloadArtwork(input.Context, item.ArtworkURL)
-	if err != nil {
-		return DownloadOutput{}, fmt.Errorf("failed to download artwork: %w", err)
+	if artworkCh != nil {
+		res := <-artworkCh
+
+		cancelArtwork()
+
+		artwork, artworkErr = res.data, res.err
+	} else {
+		artwork, artworkErr = t.downloadArtwork(input.Context, item.ArtworkURL)
 	}
 
-	if err := t.applyPatches(item, input.Account, tmpPath, destination, artwork); err != nil {
+	if artworkErr != nil {
+		return DownloadOutput{}, fmt.Errorf("failed to download artwork: %w", artworkErr)
+	}
+
+	if err := t.applyPatchesWithSinfs(item, input.Account, tmpPath, destination, artwork, input.ApplySinfs); err != nil {
 		return DownloadOutput{}, fmt.Errorf("failed to apply patches: %w", err)
 	}
 
@@ -144,6 +203,7 @@ func (t *appstore) Download(input DownloadInput) (DownloadOutput, error) {
 	return DownloadOutput{
 		DestinationPath: destination,
 		Sinfs:           item.Sinfs,
+		SinfsApplied:    input.ApplySinfs,
 	}, nil
 }
 
@@ -432,8 +492,12 @@ func (t *appstore) isDirectory(path string) (bool, error) {
 	return info.IsDir(), nil
 }
 
+func (t *appstore) applyPatches(item downloadItemResult, acc Account, src, dst string, artwork []byte) error {
+	return t.applyPatchesWithSinfs(item, acc, src, dst, artwork, false)
+}
+
 //nolint:nonamedreturns // Deferred close errors must propagate to callers.
-func (t *appstore) applyPatches(item downloadItemResult, acc Account, src, dst string, artwork []byte) (err error) {
+func (t *appstore) applyPatchesWithSinfs(item downloadItemResult, acc Account, src, dst string, artwork []byte, applySinfs bool) (err error) {
 	srcZip, err := zip.OpenReader(src)
 	if err != nil {
 		return fmt.Errorf("failed to open zip reader: %w", err)
@@ -451,7 +515,14 @@ func (t *appstore) applyPatches(item downloadItemResult, acc Account, src, dst s
 		}
 	}()
 
-	dstZip := zip.NewWriter(dstFile)
+	dstBuf := bufio.NewWriterSize(dstFile, 256*1024)
+	defer func() {
+		if flushErr := dstBuf.Flush(); flushErr != nil {
+			err = joinCleanupError(err, "failed to flush patched file", flushErr)
+		}
+	}()
+
+	dstZip := zip.NewWriter(dstBuf)
 	defer func() {
 		if closeErr := dstZip.Close(); closeErr != nil {
 			err = joinCleanupError(err, "failed to close zip writer", closeErr)
@@ -477,6 +548,12 @@ func (t *appstore) applyPatches(item downloadItemResult, acc Account, src, dst s
 	err = t.writeMetadata(item.Metadata, acc, dstZip)
 	if err != nil {
 		return fmt.Errorf("failed to write metadata: %w", err)
+	}
+
+	if applySinfs && len(item.Sinfs) > 0 {
+		if err := t.writeSinfs(srcZip, dstZip, item.Sinfs); err != nil {
+			return err
+		}
 	}
 
 	return nil

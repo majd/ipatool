@@ -109,3 +109,83 @@ func TestDownloadArtworkRejectsFailedResponse(t *testing.T) {
 		t.Fatal("missing artwork URL should be skipped")
 	}
 }
+
+func TestApplyPatchesWithSinfsSinglePass(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "source.zip")
+
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writer := zip.NewWriter(file)
+	if _, err := writer.Create("Payload/Demo.app/"); err != nil {
+		t.Fatal(err)
+	}
+
+	infoWriter, err := writer.Create("Payload/Demo.app/Info.plist")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := io.WriteString(infoWriter, `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>CFBundleExecutable</key><string>DemoBin</string></dict></plist>`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store := &appstore{os: operatingsystem.New()}
+	item := downloadItemResult{
+		Metadata: map[string]interface{}{"bundleShortVersionString": "1.0"},
+		Sinfs:    []Sinf{{ID: 1, Data: []byte("sinf-bytes")}},
+	}
+
+	dst := path + ".ipa"
+	if err := store.applyPatchesWithSinfs(item, Account{Email: "user@example.com"}, path, dst, []byte("art"), true); err != nil {
+		t.Fatal(err)
+	}
+
+	reader, err := zip.OpenReader(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+
+	entries := make(map[string]string, len(reader.File))
+
+	for _, entry := range reader.File {
+		r, err := entry.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		data, err := io.ReadAll(r)
+		r.Close()
+
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		entries[entry.Name] = string(data)
+	}
+
+	if entries["iTunesArtwork"] != "art" {
+		t.Fatalf("iTunesArtwork = %q, want %q", entries["iTunesArtwork"], "art")
+	}
+
+	if _, ok := entries["iTunesMetadata.plist"]; !ok {
+		t.Fatal("iTunesMetadata.plist missing")
+	}
+
+	if entries["Payload/Demo.app/SC_Info/DemoBin.sinf"] != "sinf-bytes" {
+		t.Fatalf("sinf = %q, want %q", entries["Payload/Demo.app/SC_Info/DemoBin.sinf"], "sinf-bytes")
+	}
+}

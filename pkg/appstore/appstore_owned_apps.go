@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/majd/ipatool/v2/pkg/http"
@@ -63,16 +64,30 @@ func (t *appstore) OwnedApps(input OwnedAppsInput) (OwnedAppsOutput, error) {
 		return OwnedAppsOutput{}, errors.New("SAP action signer is not configured")
 	}
 
-	signer, err := t.actionSignerFactory(bag.SAPConfig, machineID)
-	if err != nil {
-		return OwnedAppsOutput{}, fmt.Errorf("failed to initialize SAP action signer: %w", err)
+	var (
+		signer   ActionSigner
+		apps     []App
+		fetchErr error
+	)
+
+	if t.authBackend != nil {
+		signer, apps, fetchErr = t.fetchOwnedAppsParallel(input.Account, guid, bag.SAPConfig, machineID)
+		if signer == nil && fetchErr != nil {
+			return OwnedAppsOutput{}, fetchErr
+		}
+	} else {
+		signer, err = t.actionSignerFactory(bag.SAPConfig, machineID)
+		if err != nil {
+			return OwnedAppsOutput{}, fmt.Errorf("failed to initialize SAP action signer: %w", err)
+		}
+
+		if signer == nil {
+			return OwnedAppsOutput{}, errors.New("SAP action signer factory returned nil")
+		}
+
+		apps, fetchErr = t.fetchOwnedApps(input.Account, guid, signer)
 	}
 
-	if signer == nil {
-		return OwnedAppsOutput{}, errors.New("SAP action signer factory returned nil")
-	}
-
-	apps, fetchErr := t.fetchOwnedApps(input.Account, guid, signer)
 	if input.Platform != "" {
 		apps = slices.DeleteFunc(apps, func(app App) bool {
 			return !slices.Contains(app.Platforms, input.Platform)
@@ -158,32 +173,130 @@ func (t *appstore) fetchOwnedApps(acc Account, guid string, signer ActionSigner)
 	return mergeOwnedApps(apps), nil
 }
 
+func (t *appstore) fetchOwnedAppsParallel(acc Account, guid string, sapConfig SAPConfig, machineID []byte) (ActionSigner, []App, error) {
+	storeFront, _, _ := strings.Cut(acc.StoreFront, ",")
+	stores := []string{"34", "13"}
+
+	type loginState struct {
+		acc       Account
+		sessionID uint32
+		err       error
+	}
+
+	logins := make([]loginState, len(stores))
+
+	var loginWG sync.WaitGroup
+
+	// Overlap DAAP /login (which does not require SAP signing) across both
+	// storefronts with SAP signer initialization.
+	for i, store := range stores {
+		storeAcc := acc
+		storeAcc.StoreFront = storeFront + "," + store
+		logins[i].acc = storeAcc
+
+		loginWG.Add(1)
+
+		go func(idx int, account Account) {
+			defer loginWG.Done()
+
+			sessionID, err := t.loginOwnedAppsStorefront(account, guid)
+			logins[idx].sessionID = sessionID
+			logins[idx].err = err
+		}(i, storeAcc)
+	}
+
+	signer, err := t.actionSignerFactory(sapConfig, machineID)
+
+	loginWG.Wait()
+
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to initialize SAP action signer: %w", err)
+	}
+
+	if signer == nil {
+		return nil, nil, errors.New("SAP action signer factory returned nil")
+	}
+
+	for _, login := range logins {
+		if login.err != nil {
+			return signer, nil, login.err
+		}
+	}
+
+	type fetchResult struct {
+		apps []App
+		err  error
+	}
+
+	results := make([]fetchResult, len(stores))
+
+	var fetchWG sync.WaitGroup
+
+	for i, login := range logins {
+		fetchWG.Add(1)
+
+		go func(idx int, state loginState) {
+			defer fetchWG.Done()
+
+			apps, fetchErr := t.fetchOwnedAppsItems(state.acc, guid, state.sessionID, signer)
+			results[idx] = fetchResult{apps: apps, err: fetchErr}
+		}(i, login)
+	}
+
+	fetchWG.Wait()
+
+	var apps []App
+
+	for _, res := range results {
+		if res.err != nil {
+			return signer, nil, res.err
+		}
+
+		apps = append(apps, res.apps...)
+	}
+
+	return signer, mergeOwnedApps(apps), nil
+}
+
 func (t *appstore) fetchOwnedAppsForStorefront(acc Account, guid string, signer ActionSigner) ([]App, error) {
+	sessionID, err := t.loginOwnedAppsStorefront(acc, guid)
+	if err != nil {
+		return nil, err
+	}
+
+	return t.fetchOwnedAppsItems(acc, guid, sessionID, signer)
+}
+
+func (t *appstore) loginOwnedAppsStorefront(acc Account, guid string) (uint32, error) {
 	loginResult, err := t.ownedAppsClient.Send(t.ownedAppsLoginRequest(acc, guid))
 	if err != nil {
-		return nil, fmt.Errorf("failed to open purchase history session: %w", err)
+		return 0, fmt.Errorf("failed to open purchase history session: %w", err)
 	}
 
 	if err := ownedAppsResponseError("purchase history login", loginResult); err != nil {
-		return nil, err
+		return 0, err
 	}
 
 	if err := ownedAppsDMAPStatusError("purchase history login", loginResult.Data); err != nil {
-		return nil, err
+		return 0, err
 	}
 
 	sessionID, ok, err := firstDMAPUint(loginResult.Data, "mlid")
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse purchase history login response: %w", err)
+		return 0, fmt.Errorf("failed to parse purchase history login response: %w", err)
 	}
 
 	if !ok || sessionID > math.MaxUint32 {
-		return nil, errors.New("purchase history login response did not contain a valid session ID")
+		return 0, errors.New("purchase history login response did not contain a valid session ID")
 	}
 
+	return uint32(sessionID), nil
+}
+
+func (t *appstore) fetchOwnedAppsItems(acc Account, guid string, sessionID uint32, signer ActionSigner) ([]App, error) {
 	query := fmt.Sprintf("('com.apple.itunes.extended\\-media\\-kind:%d','com.apple.itunes.extended\\-media\\-kind:%d','com.apple.itunes.extended\\-media\\-kind:%d')", ownedAppsMediaKind, ownedArcadeAppsMediaKind, ownedMacAppsMediaKind)
 
-	updateResult, err := t.ownedAppsClient.Send(t.ownedAppsUpdateRequest(acc, guid, uint32(sessionID), query, signer))
+	updateResult, err := t.ownedAppsClient.Send(t.ownedAppsUpdateRequest(acc, guid, sessionID, query, signer))
 	if err != nil {
 		return nil, fmt.Errorf("failed to update purchase history: %w", err)
 	}
@@ -208,7 +321,7 @@ func (t *appstore) fetchOwnedAppsForStorefront(acc Account, guid string, signer 
 	itemsResult, err := t.ownedAppsClient.Send(t.ownedAppsItemsRequest(
 		acc,
 		guid,
-		uint32(sessionID),
+		sessionID,
 		uint32(latestVersion),
 		query,
 		time.Now(),

@@ -137,6 +137,7 @@ func downloadCmdWithAppStore(appStore func() appstore.AppStore) *cobra.Command {
 					Progress:          progress,
 					ExternalVersionID: externalVersionID,
 					Platform:          platform,
+					ApplySinfs:        true,
 				})
 				if err != nil {
 					return err
@@ -191,6 +192,10 @@ type sinfReplicator interface {
 
 //nolint:wrapcheck
 func replicateDownloadSinf(store sinfReplicator, platform appstore.Platform, out appstore.DownloadOutput) error {
+	if out.SinfsApplied {
+		return nil
+	}
+
 	if platform == appstore.PlatformMacOS && len(out.Sinfs) == 0 {
 		return nil
 	}

@@ -58,18 +58,58 @@ func (t *appstore) downloadMacPackage(
 		}
 	}()
 
-	if err := t.downloadFile(ctx, item.URL, encryptedPath, progress); err != nil {
-		return DownloadOutput{}, fmt.Errorf("failed to download file: %w", err)
-	}
-
 	factory := t.macDecrypterFactory
 	if factory == nil {
 		factory = defaultMacPackageDecrypterFactory
 	}
 
-	decrypter, err := factory(ctx, append([]byte(nil), hardwareID...), append([]byte(nil), dpInfo...))
-	if err != nil {
-		return DownloadOutput{}, fmt.Errorf("failed to initialize macOS package decrypter: %w", err)
+	var (
+		decrypter macPackageDecrypter
+		decErr    error
+	)
+
+	if t.authBackend != nil {
+		// Overlap StoreAgent VM boot with downloading the encrypted package.
+		decCtx, cancelDec := context.WithCancel(ctx)
+		decCh := make(chan struct {
+			decrypter macPackageDecrypter
+			err       error
+		}, 1)
+
+		go func() {
+			d, initErr := factory(decCtx, append([]byte(nil), hardwareID...), append([]byte(nil), dpInfo...))
+			decCh <- struct {
+				decrypter macPackageDecrypter
+				err       error
+			}{decrypter: d, err: initErr}
+		}()
+
+		if err := t.downloadFile(ctx, item.URL, encryptedPath, progress); err != nil {
+			cancelDec()
+
+			res := <-decCh
+			if res.decrypter != nil {
+				_ = res.decrypter.Close()
+			}
+
+			return DownloadOutput{}, fmt.Errorf("failed to download file: %w", err)
+		}
+
+		res := <-decCh
+
+		cancelDec()
+
+		decrypter, decErr = res.decrypter, res.err
+	} else {
+		if err := t.downloadFile(ctx, item.URL, encryptedPath, progress); err != nil {
+			return DownloadOutput{}, fmt.Errorf("failed to download file: %w", err)
+		}
+
+		decrypter, decErr = factory(ctx, append([]byte(nil), hardwareID...), append([]byte(nil), dpInfo...))
+	}
+
+	if decErr != nil {
+		return DownloadOutput{}, fmt.Errorf("failed to initialize macOS package decrypter: %w", decErr)
 	}
 
 	if err := t.decryptMacPackage(ctx, decrypter, encryptedPath, decryptedPath); err != nil {

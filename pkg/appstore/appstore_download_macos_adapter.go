@@ -14,7 +14,7 @@ type storeAgentDecrypter struct {
 }
 
 func defaultMacPackageDecrypterFactory(ctx context.Context, hardwareID, dpInfo []byte) (macPackageDecrypter, error) {
-	bundle, err := assets.Load(ctx)
+	bundle, err := assets.LoadStoreAgent(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load SAP assets: %w", err)
 	}
