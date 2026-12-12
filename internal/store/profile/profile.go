@@ -8,14 +8,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"strings"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 )
 
 // Data contains immutable metadata, initialized guest pages, and the plugin image.
-type Data struct{ Metadata, Pages, Plugin []byte }
+type Data struct {
+	Metadata, Pages, Plugin []byte
+	MetadataDigest          [sha256.Size]byte
+}
 
 type artifact struct {
 	Name, SHA256, Encoded string
@@ -70,24 +72,50 @@ func (l *loader) load(ctx context.Context) (Data, error) {
 }
 
 func decodeGenerated(ctx context.Context) (Data, error) {
-	metadata, err := decodeArtifact(ctx, generatedMetadata, 128<<20)
-	if err != nil {
-		return Data{}, err
+	var (
+		metadata, pages, plugin    []byte
+		metaDigest                 [sha256.Size]byte
+		metaErr, pagesErr, plugErr error
+		wg                         sync.WaitGroup
+	)
+
+	wg.Add(3)
+
+	go func() {
+		defer wg.Done()
+
+		metadata, metaDigest, metaErr = decodeArtifactWithDigest(ctx, generatedMetadata, 128<<20)
+	}()
+
+	go func() {
+		defer wg.Done()
+
+		pages, _, pagesErr = decodeArtifactWithDigest(ctx, generatedPages, 256<<20)
+	}()
+
+	go func() {
+		defer wg.Done()
+
+		plugin, _, plugErr = decodeArtifactWithDigest(ctx, generatedPlugin, 64<<20)
+	}()
+
+	wg.Wait()
+
+	if metaErr != nil {
+		return Data{}, metaErr
 	}
 
-	pages, err := decodeArtifact(ctx, generatedPages, 256<<20)
-	if err != nil {
-		return Data{}, err
+	if pagesErr != nil {
+		return Data{}, pagesErr
 	}
 
-	plugin, err := decodeArtifact(ctx, generatedPlugin, 64<<20)
-	if err != nil {
-		return Data{}, err
+	if plugErr != nil {
+		return Data{}, plugErr
 	}
 
-	result := Data{Metadata: metadata, Pages: pages, Plugin: plugin}
-	if err = validateData(result); err != nil {
-		return Data{}, err
+	result := Data{Metadata: metadata, Pages: pages, Plugin: plugin, MetadataDigest: metaDigest}
+	if len(result.Metadata) == 0 || len(result.Pages) == 0 || len(result.Pages)%4096 != 0 || len(result.Plugin) == 0 {
+		return Data{}, errors.New("incomplete compiled Store profile")
 	}
 
 	return result, nil
@@ -96,58 +124,53 @@ func decodeGenerated(ctx context.Context) (Data, error) {
 // decodeArtifact bounds decompression by the committed size and checks the raw
 // digest in addition to the compressed frame's checksum.
 func decodeArtifact(ctx context.Context, item artifact, limit int) ([]byte, error) {
+	data, _, err := decodeArtifactWithDigest(ctx, item, limit)
+
+	return data, err
+}
+
+func decodeArtifactWithDigest(ctx context.Context, item artifact, limit int) ([]byte, [sha256.Size]byte, error) {
+	var zero [sha256.Size]byte
+
 	if item.Size <= 0 || item.Size > limit {
-		return nil, fmt.Errorf("invalid compiled %s size", item.Name)
+		return nil, zero, fmt.Errorf("invalid compiled %s size", item.Name)
 	}
 
-	input := base64.NewDecoder(base64.StdEncoding, strings.NewReader(item.Encoded))
+	if err := ctx.Err(); err != nil {
+		return nil, zero, fmt.Errorf("read compiled Store profile: %w", err)
+	}
 
-	decoder, err := zstd.NewReader(contextReader{ctx: ctx, reader: input}, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(uint64(limit)))
+	compressed, err := base64.StdEncoding.DecodeString(item.Encoded)
 	if err != nil {
-		return nil, fmt.Errorf("open compiled %s: %w", item.Name, err)
+		return nil, zero, fmt.Errorf("decode compiled %s: %w", item.Name, err)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, zero, fmt.Errorf("read compiled Store profile: %w", err)
+	}
+
+	decoder, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(uint64(limit)))
+	if err != nil {
+		return nil, zero, fmt.Errorf("open compiled %s: %w", item.Name, err)
 	}
 
 	defer decoder.Close()
 
-	data := make([]byte, item.Size+1)
-
-	n, err := io.ReadFull(decoder, data)
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("decode compiled %s: %w", item.Name, err)
-	}
-
-	if n != item.Size {
-		return nil, fmt.Errorf("compiled %s has an invalid decoded size", item.Name)
-	}
-
-	data = data[:n:n]
-	if fmt.Sprintf("%x", sha256.Sum256(data)) != item.SHA256 {
-		return nil, fmt.Errorf("compiled %s failed integrity verification", item.Name)
-	}
-
-	return data, nil
-}
-
-type contextReader struct {
-	ctx    context.Context
-	reader io.Reader
-}
-
-func (r contextReader) Read(data []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, fmt.Errorf("read compiled Store profile: %w", err)
-	}
-
-	n, err := r.reader.Read(data)
-	if errors.Is(err, io.EOF) {
-		return n, io.EOF
-	}
-
+	data, err := decoder.DecodeAll(compressed, make([]byte, 0, item.Size))
 	if err != nil {
-		return n, fmt.Errorf("read compiled Store profile: %w", err)
+		return nil, zero, fmt.Errorf("decode compiled %s: %w", item.Name, err)
 	}
 
-	return n, nil
+	if len(data) != item.Size {
+		return nil, zero, fmt.Errorf("compiled %s has an invalid decoded size", item.Name)
+	}
+
+	digest := sha256.Sum256(data)
+	if fmt.Sprintf("%x", digest) != item.SHA256 {
+		return nil, zero, fmt.Errorf("compiled %s failed integrity verification", item.Name)
+	}
+
+	return data, digest, nil
 }
 
 func validateData(data Data) error {

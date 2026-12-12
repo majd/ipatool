@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/majd/ipatool/v2/internal/sap/machimage"
 )
@@ -91,10 +92,150 @@ var legacyFiles = []fileSpec{
 type bundleLoader struct {
 	gate      chan struct{}
 	installed *Bundle
+	partial   map[string][]byte
 	resolve   func(context.Context) (Bundle, error)
 }
 
 var defaultLoader = bundleLoader{gate: make(chan struct{}, 1), resolve: loadBundle}
+
+var (
+	appleMediaServicesAssetNames = map[string]bool{
+		"AppleMediaServices": true,
+	}
+	storeAMDAssetNames = map[string]bool{
+		"AppleMediaServices": true,
+		"adid":               true,
+		"FairPlayIOKit":      true,
+	}
+	sapAssetNames = map[string]bool{
+		"AppleMediaServices": true,
+		"CoreFP":             true,
+		"CoreFP.icxs":        true,
+	}
+	storeAgentAssetNames = map[string]bool{
+		"AppleMediaServices": true,
+		"CoreFP":             true,
+		"CoreFP.icxs":        true,
+		"commerce":           true,
+	}
+)
+
+// Digest returns the pinned SHA-256 digest for a named asset in requiredFiles.
+func Digest(name string) ([32]byte, bool) {
+	for _, spec := range requiredFiles {
+		if spec.name == name {
+			return spec.digest, true
+		}
+	}
+
+	return [32]byte{}, false
+}
+
+// LoadAppleMediaServices resolves and verifies only AppleMediaServices from
+// the local cache, falling back to Load when the cache is absent or needs migration.
+func LoadAppleMediaServices(ctx context.Context) (Bundle, error) {
+	return defaultLoader.loadSubset(ctx, appleMediaServicesAssetNames)
+}
+
+// LoadStoreAMD resolves and verifies only the three assets needed to compute
+// Store AMD headers (AppleMediaServices, adid, FairPlayIOKit) from the local
+// cache, avoiding reading ~58 MiB of unused FairPlay/CoreFP images on cold
+// starts. If the cache is absent or needs migration, it falls back to Load.
+func LoadStoreAMD(ctx context.Context) (Bundle, error) {
+	return defaultLoader.loadSubset(ctx, storeAMDAssetNames)
+}
+
+// LoadSAP resolves and verifies only the assets needed for SAP action signing
+// (AppleMediaServices, CoreFP, CoreFP.icxs) from the local cache, falling back
+// to Load when the cache is absent or needs migration.
+func LoadSAP(ctx context.Context) (Bundle, error) {
+	return defaultLoader.loadSubset(ctx, sapAssetNames)
+}
+
+// LoadStoreAgent resolves and verifies only the assets needed by StoreAgent
+// and kbsync generation (AppleMediaServices, CoreFP, CoreFP.icxs, commerce),
+// falling back to Load when the cache is absent or needs migration.
+func LoadStoreAgent(ctx context.Context) (Bundle, error) {
+	return defaultLoader.loadSubset(ctx, storeAgentAssetNames)
+}
+
+func (l *bundleLoader) loadSubset(ctx context.Context, names map[string]bool) (Bundle, error) {
+	if ctx == nil {
+		return Bundle{}, errors.New("apple asset context is nil")
+	}
+
+	if err := ctx.Err(); err != nil {
+		return Bundle{}, fmt.Errorf("load Apple assets: %w", err)
+	}
+
+	select {
+	case l.gate <- struct{}{}:
+	case <-ctx.Done():
+		return Bundle{}, fmt.Errorf("load Apple assets: %w", ctx.Err())
+	}
+
+	if err := ctx.Err(); err != nil {
+		<-l.gate
+
+		return Bundle{}, fmt.Errorf("load Apple assets: %w", err)
+	}
+
+	if l.installed != nil {
+		bundle := *l.installed
+		<-l.gate
+
+		return bundle, nil
+	}
+
+	if l.partial != nil {
+		allCached := true
+
+		for name := range names {
+			if len(l.partial[name]) == 0 {
+				allCached = false
+
+				break
+			}
+		}
+
+		if allCached {
+			bundle := bundleFrom(l.partial)
+			<-l.gate
+
+			return bundle, nil
+		}
+	}
+
+	directory, err := cacheDirectory()
+	if err == nil {
+		specs := make([]fileSpec, 0, len(names))
+
+		for _, spec := range requiredFiles {
+			if names[spec.name] {
+				specs = append(specs, spec)
+			}
+		}
+
+		if files, readErr := readCacheFiles(directory, specs, l.partial); readErr == nil {
+			if l.partial == nil {
+				l.partial = make(map[string][]byte, len(requiredFiles))
+			}
+
+			for name, data := range files {
+				l.partial[name] = data
+			}
+
+			bundle := bundleFrom(l.partial)
+			<-l.gate
+
+			return bundle, nil
+		}
+	}
+
+	<-l.gate
+
+	return l.load(ctx)
+}
 
 // Load resolves and verifies the pinned macOS framework profile once per process.
 // The returned slices are shared and must not be modified by callers.
@@ -238,18 +379,63 @@ func readCache(directory string) (Bundle, error) {
 }
 
 func readCacheSpecs(directory string, specs []fileSpec) (Bundle, error) {
-	files := make(map[string][]byte, len(specs))
-
-	for _, spec := range specs {
-		data, err := readCacheData(filepath.Join(directory, spec.name), spec.size, &spec)
-		if err != nil {
-			return Bundle{}, fmt.Errorf("read cached Apple SAP asset %s: %w", spec.name, err)
-		}
-
-		files[spec.name] = data
+	files, err := readCacheFiles(directory, specs, nil)
+	if err != nil {
+		return Bundle{}, err
 	}
 
 	return bundleFrom(files), nil
+}
+
+func readCacheFiles(directory string, specs []fileSpec, existing map[string][]byte) (map[string][]byte, error) {
+	type result struct {
+		name string
+		data []byte
+		err  error
+	}
+
+	results := make([]result, len(specs))
+
+	var wg sync.WaitGroup
+
+	for i, spec := range specs {
+		if existing != nil {
+			if cached := existing[spec.name]; len(cached) == spec.size {
+				results[i] = result{name: spec.name, data: cached}
+
+				continue
+			}
+		}
+
+		wg.Add(1)
+
+		go func(index int, item fileSpec) {
+			defer wg.Done()
+
+			data, err := readCacheData(filepath.Join(directory, item.name), item.size, &item)
+			if err != nil {
+				results[index] = result{err: fmt.Errorf("read cached Apple SAP asset %s: %w", item.name, err)}
+
+				return
+			}
+
+			results[index] = result{name: item.name, data: data}
+		}(i, spec)
+	}
+
+	wg.Wait()
+
+	files := make(map[string][]byte, len(specs))
+
+	for _, res := range results {
+		if res.err != nil {
+			return nil, res.err
+		}
+
+		files[res.name] = res.data
+	}
+
+	return files, nil
 }
 
 func readCacheFile(path string, expectedSize int) ([]byte, error) {

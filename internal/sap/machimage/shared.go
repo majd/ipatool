@@ -16,7 +16,23 @@ func OpenShared(name string, input []byte) (*Image, error) {
 		return nil, fmt.Errorf("open %s: %w", name, err)
 	}
 
-	return openImage(name, data, make(map[uint64][]byte))
+	return openImage(name, data, make(map[uint64][]byte), nil)
+}
+
+// OpenSharedVerified opens an immutable arm64 image whose SHA-256 digest has
+// already been verified by the caller, avoiding redundant hashing on cache hits.
+func OpenSharedVerified(name string, input []byte, digest [32]byte) (*Image, error) {
+	data, err := ARM64Slice(input)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", name, err)
+	}
+
+	var precomputed *[32]byte
+	if len(data) == len(input) {
+		precomputed = &digest
+	}
+
+	return openImage(name, data, make(map[uint64][]byte), precomputed)
 }
 
 func (i *Image) writeAt(offset uint64, data []byte) {

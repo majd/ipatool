@@ -2,6 +2,7 @@
 package emulator
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -9,9 +10,11 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/majd/ipatool/v2/internal/sap/assets"
 	"github.com/majd/ipatool/v2/internal/sap/machimage"
 	"github.com/majd/ipatool/v2/internal/sap/unicorn"
 	storeprofile "github.com/majd/ipatool/v2/internal/store/profile"
@@ -78,21 +81,46 @@ type Runtime struct {
 	selectorAddresses           map[string]uint64
 	objects                     map[uint64]*Object
 	pages                       map[uint64]bool
+	mappedRanges                [][2]uint64
+	strict                      bool
 	cursor                      uint64
 	fault                       error
 	trace                       []string
 
 	entries map[uint64]string
-	hook    *unicorn.Hook
+	hooks   []*unicorn.Hook
 }
 
 func Open(ctx context.Context, imageData []byte, prepared storeprofile.Data) (*Runtime, error) {
 	return open(ctx, imageData, prepared, false)
 }
 
+// OpenVerified opens the full AppleMediaServices + AMSAccountAuthenticationPlugin
+// guest using already-verified pinned assets and profile metadata.
+func OpenVerified(ctx context.Context, imageData []byte, prepared storeprofile.Data) (*Runtime, error) {
+	return openWithOptions(ctx, imageData, prepared, openOptions{verifiedImage: true})
+}
+
+// OpenForAMD opens an AppleMediaServices guest configured for Store AMD header
+// generation without loading the authentication plugin or re-hashing already
+// verified pinned assets.
+func OpenForAMD(ctx context.Context, imageData []byte, prepared storeprofile.Data) (*Runtime, error) {
+	return openWithOptions(ctx, imageData, prepared, openOptions{skipPlugin: true, verifiedImage: true})
+}
+
+type openOptions struct {
+	strict        bool
+	skipPlugin    bool
+	verifiedImage bool
+}
+
 // open optionally guards accesses against the exported page set. Validation and
 // production use the same grouped mappings to stay within Unicorn section limits.
 func open(ctx context.Context, imageData []byte, prepared storeprofile.Data, strict bool) (*Runtime, error) {
+	return openWithOptions(ctx, imageData, prepared, openOptions{strict: strict})
+}
+
+func openWithOptions(ctx context.Context, imageData []byte, prepared storeprofile.Data, opts openOptions) (*Runtime, error) {
 	if ctx == nil {
 		return nil, errors.New("emulator context is nil")
 	}
@@ -101,12 +129,106 @@ func open(ctx context.Context, imageData []byte, prepared storeprofile.Data, str
 		return nil, fmt.Errorf("prepare store runtime: %w", err)
 	}
 
-	if fmt.Sprintf("%x", sha256.Sum256(imageData)) != "95f4558aa2c0ccd9f96ed479e336b630b46bf4b4e0baabc1c1ac8c7d55e21ab4" {
-		return nil, errors.New("AppleMediaServices does not match the pinned 26A434 image")
+	var amsDigest *[sha256.Size]byte
+
+	if opts.verifiedImage {
+		if d, ok := assets.Digest("AppleMediaServices"); ok {
+			amsDigest = &d
+		}
 	}
 
-	metadata, err := cachedMetadata.load(ctx, prepared.Metadata)
+	if amsDigest == nil {
+		sum := sha256.Sum256(imageData)
+		if fmt.Sprintf("%x", sum) != "95f4558aa2c0ccd9f96ed479e336b630b46bf4b4e0baabc1c1ac8c7d55e21ab4" {
+			return nil, errors.New("AppleMediaServices does not match the pinned 26A434 image")
+		}
+
+		amsDigest = &sum
+	}
+
+	var metaDigest *[sha256.Size]byte
+
+	if opts.verifiedImage && prepared.MetadataDigest != ([sha256.Size]byte{}) {
+		d := prepared.MetadataDigest
+		metaDigest = &d
+	}
+
+	type prepResult struct {
+		engine *unicorn.Engine
+		image  *machimage.Image
+		plugin *machimage.Image
+		err    error
+	}
+
+	var (
+		metadata *runtimeMetadata
+		err      error
+		prepCh   chan prepResult
+	)
+
+	// Overlap Unicorn engine creation and Mach-O image preparation with
+	// metadata JSON decoding on cold startup.
+	if !opts.strict {
+		prepCh = make(chan prepResult, 1)
+
+		go func() {
+			eng, engErr := unicorn.New(ctx)
+			if engErr != nil {
+				prepCh <- prepResult{err: engErr}
+
+				return
+			}
+
+			img, imgErr := machimage.OpenSharedVerified("AppleMediaServices", imageData, *amsDigest)
+			if imgErr != nil {
+				_ = eng.Close()
+				prepCh <- prepResult{err: imgErr}
+
+				return
+			}
+
+			if relErr := img.PreparePrelinked(nil, func(symbol string) (uint64, error) { return 0, fmt.Errorf("unexpected relocation %s", symbol) }); relErr != nil {
+				_ = eng.Close()
+				prepCh <- prepResult{err: relErr}
+
+				return
+			}
+
+			var plugImg *machimage.Image
+
+			if !opts.skipPlugin && len(prepared.Plugin) > 0 {
+				var plugDigest [sha256.Size]byte
+
+				if opts.verifiedImage {
+					if p, pErr := machimage.OpenShared("AMSAccountAuthenticationPlugin", prepared.Plugin); pErr == nil {
+						if rErr := p.PreparePrelinked(nil, func(symbol string) (uint64, error) { return 0, fmt.Errorf("unexpected relocation %s", symbol) }); rErr == nil {
+							plugImg = p
+						}
+					}
+				} else {
+					plugDigest = sha256.Sum256(prepared.Plugin)
+					if fmt.Sprintf("%x", plugDigest) == "e33fff05a6e6593dd91e33fd103b5d3068b62a787c680df33b859f19b3acc4ea" {
+						if p, pErr := machimage.OpenSharedVerified("AMSAccountAuthenticationPlugin", prepared.Plugin, plugDigest); pErr == nil {
+							if rErr := p.PreparePrelinked(nil, func(symbol string) (uint64, error) { return 0, fmt.Errorf("unexpected relocation %s", symbol) }); rErr == nil {
+								plugImg = p
+							}
+						}
+					}
+				}
+			}
+
+			prepCh <- prepResult{engine: eng, image: img, plugin: plugImg}
+		}()
+	}
+
+	metadata, err = cachedMetadata.loadWithDigest(ctx, prepared.Metadata, metaDigest)
 	if err != nil {
+		if prepCh != nil {
+			if prep := <-prepCh; prep.engine != nil {
+				_ = prep.engine.Close()
+			}
+		}
+
 		return nil, fmt.Errorf("prepare store runtime: %w", err)
 	}
 
@@ -114,27 +236,57 @@ func open(ctx context.Context, imageData []byte, prepared storeprofile.Data, str
 
 	imageInputs := map[string][]byte{"AppleMediaServices": imageData}
 
-	if profile.PluginUUID != "" {
+	if !opts.skipPlugin && profile.PluginUUID != "" {
 		if profile.PluginUUID != "B8C07F94-4868-3CD7-A59A-F01E8C24C1B7" {
+			if prepCh != nil {
+				if prep := <-prepCh; prep.engine != nil {
+					_ = prep.engine.Close()
+				}
+			}
+
 			return nil, errors.New("unsupported authentication plugin UUID")
 		}
 
 		plugin := prepared.Plugin
-		if fmt.Sprintf("%x", sha256.Sum256(plugin)) != "e33fff05a6e6593dd91e33fd103b5d3068b62a787c680df33b859f19b3acc4ea" {
+		if !opts.verifiedImage && fmt.Sprintf("%x", sha256.Sum256(plugin)) != "e33fff05a6e6593dd91e33fd103b5d3068b62a787c680df33b859f19b3acc4ea" {
+			if prepCh != nil {
+				if prep := <-prepCh; prep.engine != nil {
+					_ = prep.engine.Close()
+				}
+			}
+
 			return nil, errors.New("authentication plugin does not match the pinned image")
 		}
 
 		imageInputs["AMSAccountAuthenticationPlugin"] = plugin
 	}
 
-	engine, err := unicorn.New(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("prepare store runtime: %w", err)
+	var (
+		engine          *unicorn.Engine
+		preloadedAMS    *machimage.Image
+		preloadedPlugin *machimage.Image
+	)
+
+	if prepCh != nil {
+		prep := <-prepCh
+		if prep.err != nil {
+			return nil, fmt.Errorf("prepare store runtime: %w", prep.err)
+		}
+
+		engine = prep.engine
+		preloadedAMS = prep.image
+		preloadedPlugin = prep.plugin
+	} else {
+		engine, err = unicorn.New(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("prepare store runtime: %w", err)
+		}
 	}
 
 	r := metadata.newRuntime()
 	r.engine = engine
 	r.ctx = ctx
+	r.strict = opts.strict
 	r.callbacks = map[uint64]func(){}
 	ready := false
 
@@ -145,47 +297,82 @@ func open(ctx context.Context, imageData []byte, prepared storeprofile.Data, str
 	}()
 
 	for _, region := range [][2]uint64{{heapBase, heapSize}, {stackBase, stackSize}, {returnPC, 4096}} {
-		if err = r.MemMap(region[0], region[1]); err != nil {
-			return nil, fmt.Errorf("prepare store runtime: %w", err)
+		if opts.strict {
+			if err = r.MemMap(region[0], region[1]); err != nil {
+				return nil, fmt.Errorf("prepare store runtime: %w", err)
+			}
+		} else {
+			if err = r.engine.MemMap(region[0], region[1]); err != nil {
+				return nil, fmt.Errorf("prepare store runtime: %w", err)
+			}
+
+			r.mappedRanges = append(r.mappedRanges, [2]uint64{region[0], region[0] + region[1]})
 		}
 	}
 
-	images := make([]*machimage.Image, 0, len(imageInputs))
+	type namedImage struct {
+		name  string
+		image *machimage.Image
+	}
+
+	images := make([]namedImage, 0, len(imageInputs))
+	imageMappedRanges := make([][2]uint64, 0, 16)
 
 	for name, data := range imageInputs {
-		image, e := machimage.OpenShared(name, data)
-		if e != nil {
-			return nil, fmt.Errorf("prepare store runtime: %w", e)
+		var (
+			image *machimage.Image
+			e     error
+		)
+
+		if name == "AppleMediaServices" && preloadedAMS != nil {
+			image = preloadedAMS
+		} else if name == "AMSAccountAuthenticationPlugin" && preloadedPlugin != nil {
+			image = preloadedPlugin
+		} else {
+			if name == "AppleMediaServices" && amsDigest != nil {
+				image, e = machimage.OpenSharedVerified(name, data, *amsDigest)
+			} else {
+				image, e = machimage.OpenShared(name, data)
+			}
+
+			if e != nil {
+				return nil, fmt.Errorf("prepare store runtime: %w", e)
+			}
+
+			if e = image.PreparePrelinked(nil, func(symbol string) (uint64, error) { return 0, fmt.Errorf("unexpected relocation %s", symbol) }); e != nil {
+				return nil, fmt.Errorf("prepare store runtime: %w", e)
+			}
 		}
 
-		if e = image.PreparePrelinked(nil, func(symbol string) (uint64, error) { return 0, fmt.Errorf("unexpected relocation %s", symbol) }); e != nil {
-			return nil, fmt.Errorf("prepare store runtime: %w", e)
-		}
+		rangesBefore := len(r.mappedRanges)
 
 		if e = image.Load(r); e != nil {
 			return nil, fmt.Errorf("prepare store runtime: %w", e)
 		}
 
-		images = append(images, image)
+		if len(r.mappedRanges) > rangesBefore {
+			imageMappedRanges = append(imageMappedRanges, r.mappedRanges[rangesBefore:]...)
+		}
+
+		images = append(images, namedImage{name: name, image: image})
 	}
 
 	pageData := prepared.Pages
-	addresses := make([]uint64, 0, len(profile.Pages))
+	addresses := make([]uint64, 0, len(profile.Pages)+len(metadata.callPages))
 
 	for _, page := range profile.Pages {
-		if !r.pages[page.Address] {
+		if !r.isPageMapped(page.Address) {
 			addresses = append(addresses, page.Address)
 		}
 	}
 
-	for _, call := range profile.Calls {
-		page := call.Address &^ 4095
-		if !r.pages[page] {
-			addresses = append(addresses, page)
+	for _, cp := range metadata.callPages {
+		if !r.isPageMapped(cp.page) {
+			addresses = append(addresses, cp.page)
 		}
 	}
 
-	if strict {
+	if opts.strict {
 		allowed := maps.Clone(r.pages)
 		for _, address := range addresses {
 			allowed[address] = true
@@ -217,41 +404,21 @@ func open(ctx context.Context, imageData []byte, prepared storeprofile.Data, str
 		return nil, fmt.Errorf("prepare store runtime: %w", err)
 	}
 
-	for _, call := range profile.Calls {
-		page := call.Address &^ 4095
-		if !r.pages[page] {
-			if err = r.MemMap(page, 4096); err != nil {
-				return nil, fmt.Errorf("prepare store runtime: %w", err)
-			}
-		}
-
-		if err = r.MemWrite(call.Address, []byte{0xc0, 0x03, 0x5f, 0xd6}); err != nil {
-			return nil, fmt.Errorf("prepare store runtime: %w", err)
-		}
+	if err = writeCallStubs(r, metadata, imageMappedRanges, opts.strict); err != nil {
+		return nil, fmt.Errorf("prepare store runtime: %w", err)
 	}
+
 	// Non-fragile ivar offsets are fixed by the Objective-C loader on macOS.
-	for _, image := range images {
-		r.codeRanges = append(r.codeRanges, image.InstructionRanges()...)
+	var ivarData [4]byte
 
-		for _, sym := range image.Symbols() {
-			if !strings.HasPrefix(sym.Name, "_OBJC_IVAR_$_") {
-				continue
-			}
+	for _, item := range images {
+		r.codeRanges = append(r.codeRanges, item.image.InstructionRanges()...)
 
-			parts := strings.SplitN(strings.TrimPrefix(sym.Name, "_OBJC_IVAR_$_"), ".", 2)
-			if len(parts) != 2 {
-				continue
-			}
+		for _, patch := range metadata.ivarPatchesForImage(item.name, item.image) {
+			binary.LittleEndian.PutUint32(ivarData[:], patch.offset)
 
-			if c := r.classes[parts[0]]; c != nil {
-				if offset, ok := c.Ivars[parts[1]]; ok {
-					data := make([]byte, 4)
-					binary.LittleEndian.PutUint32(data, uint32(offset))
-
-					if err = r.MemWrite(sym.Value, data); err != nil {
-						return nil, fmt.Errorf("prepare store runtime: %w", err)
-					}
-				}
+			if err = r.MemWrite(patch.address, ivarData[:]); err != nil {
+				return nil, fmt.Errorf("prepare store runtime: %w", err)
 			}
 		}
 	}
@@ -262,14 +429,165 @@ func open(ctx context.Context, imageData []byte, prepared storeprofile.Data, str
 		}
 	}
 
-	r.hook, err = engine.AddCodeHook(0, ^uint64(0), r.step)
-	if err != nil {
-		return nil, fmt.Errorf("prepare store runtime: %w", err)
+	for _, seg := range codeHookRanges(r.codeRanges, r.calls) {
+		hook, hErr := engine.AddCodeHook(seg[0], seg[1], r.step)
+		if hErr != nil {
+			return nil, fmt.Errorf("prepare store runtime: %w", hErr)
+		}
+
+		r.hooks = append(r.hooks, hook)
 	}
 
 	ready = true
 
 	return r, nil
+}
+
+func writeCallStubs(r *Runtime, metadata *runtimeMetadata, imageRanges [][2]uint64, strict bool) error {
+	retBytes := [4]byte{0xc0, 0x03, 0x5f, 0xd6}
+
+	var pageBuf [4096]byte
+
+	for _, cp := range metadata.callPages {
+		if !r.isPageMapped(cp.page) {
+			if err := r.MemMap(cp.page, 4096); err != nil {
+				return err
+			}
+		}
+
+		// Pages not populated by profile.Pages or Mach-O images are zero-filled,
+		// so all RET stubs on a page can be written in a single batched MemWrite.
+		canBatch := !strict && len(cp.offsets) > 1 && !metadata.profilePageSet[cp.page] && !pageInRanges(cp.page, imageRanges)
+		if canBatch {
+			minOff := int(cp.offsets[0])
+			maxEnd := int(cp.offsets[len(cp.offsets)-1]) + 4
+			clear(pageBuf[minOff:maxEnd])
+
+			for _, off := range cp.offsets {
+				copy(pageBuf[int(off):int(off)+4], retBytes[:])
+			}
+
+			if err := r.MemWrite(cp.page+uint64(minOff), pageBuf[minOff:maxEnd]); err != nil {
+				return err
+			}
+
+			continue
+		}
+
+		for _, off := range cp.offsets {
+			if err := r.MemWrite(cp.page+uint64(off), retBytes[:]); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+func pageInRanges(page uint64, ranges [][2]uint64) bool {
+	for _, span := range ranges {
+		if page >= span[0] && page < span[1] {
+			return true
+		}
+	}
+
+	return false
+}
+
+// codeHookRanges returns the complement of pure-code instruction ranges (those
+// containing no hooked call stubs) over [0, ^uint64(0)]. That lets QEMU TCG
+// compile and chain Apple's __text basic blocks without per-instruction FFI
+// callbacks while still trapping every call stub, host callback, and out-of-image
+// execution attempt in r.step.
+func codeHookRanges(codeRanges [][2]uint64, calls map[uint64]Call) [][2]uint64 {
+	var excluded [][2]uint64
+
+	for _, cr := range codeRanges {
+		if cr[1] <= cr[0] {
+			continue
+		}
+
+		var splits []uint64
+
+		for addr := range calls {
+			if addr >= cr[0] && addr < cr[1] {
+				splits = append(splits, addr)
+			}
+		}
+
+		if len(splits) == 0 {
+			excluded = append(excluded, cr)
+
+			continue
+		}
+
+		slices.Sort(splits)
+
+		cur := cr[0]
+		for _, addr := range splits {
+			if addr > cur {
+				excluded = append(excluded, [2]uint64{cur, addr})
+			}
+
+			if addr+4 > cur {
+				cur = addr + 4
+			}
+		}
+
+		if cur < cr[1] {
+			excluded = append(excluded, [2]uint64{cur, cr[1]})
+		}
+	}
+
+	if len(excluded) == 0 {
+		return [][2]uint64{{0, ^uint64(0)}}
+	}
+
+	slices.SortFunc(excluded, func(a, b [2]uint64) int {
+		if a[0] < b[0] {
+			return -1
+		}
+
+		if a[0] > b[0] {
+			return 1
+		}
+
+		if a[1] < b[1] {
+			return -1
+		}
+
+		if a[1] > b[1] {
+			return 1
+		}
+
+		return 0
+	})
+
+	merged := excluded[:0]
+	for _, span := range excluded {
+		if len(merged) == 0 || span[0] > merged[len(merged)-1][1] {
+			merged = append(merged, span)
+		} else if span[1] > merged[len(merged)-1][1] {
+			merged[len(merged)-1][1] = span[1]
+		}
+	}
+
+	var result [][2]uint64
+
+	cur := uint64(0)
+	for _, span := range merged {
+		if span[0] > cur {
+			result = append(result, [2]uint64{cur, span[0] - 1})
+		}
+
+		cur = span[1]
+	}
+
+	if cur < ^uint64(0) {
+		result = append(result, [2]uint64{cur, ^uint64(0)})
+	}
+
+	return result
 }
 func methodKey(class, selector string, meta bool) string {
 	prefix := "-"
@@ -279,6 +597,48 @@ func methodKey(class, selector string, meta bool) string {
 
 	return prefix + "[" + class + " " + selector + "]"
 }
+func (r *Runtime) SetContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	r.ctx = ctx
+}
+
+func (r *Runtime) ShouldDiscard() bool {
+	return r == nil || r.engine == nil || r.fault != nil || r.cursor > heapSize/2 || r.termsActionAdapterInstalled
+}
+
+// ResetForReuse clears per-request host state while keeping the compiled TCG
+// translation cache and AppleMediaServices dispatch_once singletons intact.
+func (r *Runtime) ResetForReuse() {
+	r.lastResponse = nil
+	r.transportError = nil
+	r.streamResponse = false
+	r.noRedirects = false
+	r.authRequest = false
+	r.transport = nil
+	r.xpcSyncHandler = nil
+	r.hardwareID = nil
+	r.fault = nil
+	r.trace = nil
+	r.steps = 0
+	r.currentTask = nil
+	r.currentQueue = 0
+	r.selectedQueue = 0
+	clear(r.callbacks)
+	clear(r.responseHeaders)
+	clear(r.inflaters)
+	clear(r.tasks)
+	clear(r.pendingQueues)
+	clear(r.observers)
+	clear(r.taskLocalFrames)
+	clear(r.preferences)
+	r.pending = nil
+	r.timers = nil
+	r.ctx = context.Background()
+}
+
 func (r *Runtime) Close() error {
 	if r.engine == nil {
 		return nil
@@ -294,6 +654,7 @@ func (r *Runtime) Close() error {
 	clear(r.tasks)
 	r.pending = nil
 	r.timers = nil
+	r.hooks = nil
 	err := r.engine.Close()
 	r.engine = nil
 
@@ -303,10 +664,68 @@ func (r *Runtime) Close() error {
 
 	return nil
 }
+func (r *Runtime) isPageMapped(page uint64) bool {
+	if r.strict && r.pages[page] {
+		return true
+	}
+
+	for _, span := range r.mappedRanges {
+		if page >= span[0] && page < span[1] {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (r *Runtime) MemMap(address, size uint64) error {
+	if !r.strict {
+		end := address + size
+		unmapped := [][2]uint64{{address, end}}
+
+		for _, span := range r.mappedRanges {
+			if span[1] <= address || span[0] >= end {
+				continue
+			}
+
+			next := make([][2]uint64, 0, len(unmapped)+1)
+
+			for _, part := range unmapped {
+				if span[1] <= part[0] || span[0] >= part[1] {
+					next = append(next, part)
+
+					continue
+				}
+
+				if span[0] > part[0] {
+					next = append(next, [2]uint64{part[0], span[0]})
+				}
+
+				if span[1] < part[1] {
+					next = append(next, [2]uint64{span[1], part[1]})
+				}
+			}
+
+			unmapped = next
+			if len(unmapped) == 0 {
+				return nil
+			}
+		}
+
+		for _, part := range unmapped {
+			if err := r.engine.MemMap(part[0], part[1]-part[0]); err != nil {
+				return fmt.Errorf("map guest memory: %w", err)
+			}
+
+			r.mappedRanges = append(r.mappedRanges, part)
+		}
+
+		return nil
+	}
+
 	overlap := false
 	for page := address; page < address+size; page += 4096 {
-		overlap = overlap || r.pages[page]
+		overlap = overlap || r.isPageMapped(page)
 	}
 
 	if !overlap {
@@ -322,14 +741,14 @@ func (r *Runtime) MemMap(address, size uint64) error {
 	}
 
 	for page := address; page < address+size; {
-		if r.pages[page] {
+		if r.isPageMapped(page) {
 			page += 4096
 
 			continue
 		}
 
 		end := page + 4096
-		for end < address+size && !r.pages[end] {
+		for end < address+size && !r.isPageMapped(end) {
 			end += 4096
 		}
 
@@ -378,12 +797,12 @@ func (r *Runtime) alloc(size uint64) uint64 {
 	return address
 }
 func (r *Runtime) read64(address uint64) uint64 {
-	b, e := r.engine.MemRead(address, 8)
-	if e != nil {
+	var b [8]byte
+	if e := r.engine.MemReadInto(b[:], address); e != nil {
 		panic(fmt.Sprintf("read guest pointer %#x: %v", address, e))
 	}
 
-	return binary.LittleEndian.Uint64(b)
+	return binary.LittleEndian.Uint64(b[:])
 }
 func (r *Runtime) write64(address, value uint64) {
 	var b [8]byte
@@ -424,19 +843,31 @@ func (r *Runtime) cstring(address uint64) string {
 		return value
 	}
 
-	var b []byte
+	var (
+		out []byte
+		buf [256]byte
+	)
 
-	for i := uint64(0); i < 16384; i++ {
-		v, e := r.engine.MemRead(address+i, 1)
-		if e != nil {
+	for offset := uint64(0); offset < 16384; {
+		cur := address + offset
+		chunk := min(uint64(len(buf)), 4096-(cur&4095), 16384-offset)
+
+		if e := r.engine.MemReadInto(buf[:chunk], cur); e != nil {
 			panic(fmt.Sprintf("read C string %#x: %v", address, e))
 		}
 
-		if v[0] == 0 {
-			return string(b)
+		if idx := bytes.IndexByte(buf[:chunk], 0); idx >= 0 {
+			if len(out) == 0 {
+				return string(buf[:idx])
+			}
+
+			out = append(out, buf[:idx]...)
+
+			return string(out)
 		}
 
-		b = append(b, v[0])
+		out = append(out, buf[:chunk]...)
+		offset += chunk
 	}
 
 	panic("unterminated guest string")
@@ -610,6 +1041,13 @@ func (r *Runtime) step(address uint64, _ uint32) {
 			_ = r.engine.Stop()
 		}
 	}()
+
+	r.steps++
+	if r.steps%256 == 0 {
+		if err := r.ctx.Err(); err != nil {
+			panic(err)
+		}
+	}
 
 	if callback := r.callbacks[address]; callback != nil {
 		callback()

@@ -9,6 +9,10 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/majd/ipatool/v2/internal/sap/machimage"
 )
 
 // Keep one immutable template, bounded independently of the number of requests.
@@ -21,24 +25,47 @@ type metadataCache struct {
 	prepared *runtimeMetadata
 }
 
+type callPage struct {
+	page    uint64
+	offsets []uint16
+}
+
+type ivarPatch struct {
+	address uint64
+	offset  uint32
+}
+
 type runtimeMetadata struct {
 	profile           Profile
 	classes           map[string]*Class
 	classNames        map[uint64]string
 	methods           map[string]uint64
 	calls             map[uint64]Call
+	callPages         []callPage
+	profilePageSet    map[uint64]bool
 	selectors         map[uint64]string
 	selectorAddresses map[string]uint64
 	objects           map[uint64]Object
 	entries           map[uint64]string
+	ivarMu            sync.Mutex
+	ivarPatches       map[string][]ivarPatch
 }
 
 func (c *metadataCache) load(ctx context.Context, raw []byte) (*runtimeMetadata, error) {
+	return c.loadWithDigest(ctx, raw, nil)
+}
+
+func (c *metadataCache) loadWithDigest(ctx context.Context, raw []byte, precomputed *[sha256.Size]byte) (*runtimeMetadata, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("load Store metadata: %w", err)
 	}
 
-	digest := sha256.Sum256(raw)
+	var digest [sha256.Size]byte
+	if precomputed != nil && *precomputed != ([sha256.Size]byte{}) {
+		digest = *precomputed
+	} else {
+		digest = sha256.Sum256(raw)
+	}
 	select {
 	case c.gate <- struct{}{}:
 	case <-ctx.Done():
@@ -82,7 +109,23 @@ func prepareMetadata(raw []byte) (*runtimeMetadata, error) {
 	// Pinned dyld lazy-import thunk, verified against its resolved import slot
 	// (0x1eaaee178). This is a host diagnostics preference, not Store logic.
 	profile.Calls = append(profile.Calls, Call{Address: 0x1a2d0fb94, Symbol: "CRIsAutoSubmitEnabled"})
-	m := &runtimeMetadata{profile: profile, classes: map[string]*Class{}, classNames: map[uint64]string{}, methods: map[string]uint64{}, calls: map[uint64]Call{}, selectors: map[uint64]string{}, selectorAddresses: map[string]uint64{}, objects: map[uint64]Object{}, entries: map[uint64]string{}}
+	m := &runtimeMetadata{
+		profile:           profile,
+		classes:           map[string]*Class{},
+		classNames:        map[uint64]string{},
+		methods:           map[string]uint64{},
+		calls:             make(map[uint64]Call, len(profile.Calls)),
+		profilePageSet:    make(map[uint64]bool, len(profile.Pages)),
+		selectors:         map[uint64]string{},
+		selectorAddresses: map[string]uint64{},
+		objects:           make(map[uint64]Object, len(profile.Strings)+len(profile.Constants)),
+		entries:           map[uint64]string{},
+		ivarPatches:       map[string][]ivarPatch{},
+	}
+
+	for _, page := range profile.Pages {
+		m.profilePageSet[page.Address] = true
+	}
 
 	for i := range m.profile.Classes {
 		class := &m.profile.Classes[i]
@@ -134,11 +177,30 @@ func prepareMetadata(raw []byte) (*runtimeMetadata, error) {
 		m.objects[address] = Object{Class: value.Kind, Value: data}
 	}
 
+	callAddrs := make([]uint64, 0, len(profile.Calls))
+
 	for _, call := range profile.Calls {
 		m.calls[call.Address] = call
+		callAddrs = append(callAddrs, call.Address)
+
 		if call.Selector != "" {
 			m.selectors[call.SelectorAddress] = call.Selector
 			m.selectorAddresses[call.Selector] = call.SelectorAddress
+		}
+	}
+
+	slices.Sort(callAddrs)
+	callAddrs = slices.Compact(callAddrs)
+
+	for _, addr := range callAddrs {
+		page := addr &^ 4095
+		off := uint16(addr & 4095)
+
+		if len(m.callPages) == 0 || m.callPages[len(m.callPages)-1].page != page {
+			m.callPages = append(m.callPages, callPage{page: page, offsets: []uint16{off}})
+		} else {
+			last := &m.callPages[len(m.callPages)-1]
+			last.offsets = append(last.offsets, off)
 		}
 	}
 
@@ -148,6 +210,41 @@ func prepareMetadata(raw []byte) (*runtimeMetadata, error) {
 	m.profile.Constants = nil
 
 	return m, nil
+}
+
+func (m *runtimeMetadata) ivarPatchesForImage(name string, image *machimage.Image) []ivarPatch {
+	m.ivarMu.Lock()
+	if patches, ok := m.ivarPatches[name]; ok {
+		m.ivarMu.Unlock()
+
+		return patches
+	}
+	m.ivarMu.Unlock()
+
+	var patches []ivarPatch
+
+	for _, sym := range image.Symbols() {
+		if !strings.HasPrefix(sym.Name, "_OBJC_IVAR_$_") {
+			continue
+		}
+
+		parts := strings.SplitN(strings.TrimPrefix(sym.Name, "_OBJC_IVAR_$_"), ".", 2)
+		if len(parts) != 2 {
+			continue
+		}
+
+		if c := m.classes[parts[0]]; c != nil {
+			if offset, ok := c.Ivars[parts[1]]; ok {
+				patches = append(patches, ivarPatch{address: sym.Value, offset: uint32(offset)})
+			}
+		}
+	}
+
+	m.ivarMu.Lock()
+	m.ivarPatches[name] = patches
+	m.ivarMu.Unlock()
+
+	return patches
 }
 
 func (m *runtimeMetadata) newRuntime() *Runtime {
