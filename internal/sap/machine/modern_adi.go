@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 
 	"github.com/majd/ipatool/v2/internal/sap/assets"
 )
@@ -42,54 +43,177 @@ type ModernADI struct {
 	daemonHandler uint64
 }
 
+// OpenModernADIForXPC opens only the emulated com.apple.adid daemon and
+// FairPlayIOKit kernel client required to service Store AMD XPC exchanges,
+// omitting the unused commerce and fairplayd VMs and booting both in parallel.
+func OpenModernADIForXPC(ctx context.Context, bundle assets.Bundle, identifier, state []byte) (*ModernADI, error) {
+	if len(identifier) != 16 {
+		return nil, errors.New("modern ADI host UUID must be 16 bytes")
+	}
+
+	type vmResult struct {
+		machine *Machine
+		err     error
+	}
+
+	adidCh := make(chan vmResult, 1)
+
+	go func() {
+		daemon, _, err := openRuntime(ctx, bundle, runtimeOptions{
+			extraImages: []imageSpec{{name: "adid", data: bundle.ADID, base: modernADIDBase}},
+			shims:       shimOptions{pauseRunLoop: true},
+			standalone:  true,
+		})
+		adidCh <- vmResult{machine: daemon, err: err}
+	}()
+
+	var kernel *Machine
+
+	if len(bundle.FairPlayKext) != 0 {
+		var err error
+
+		kernel, _, err = openRuntime(ctx, bundle, runtimeOptions{
+			extraImages: []imageSpec{{name: "FairPlayIOKit", data: bundle.FairPlayKext, base: modernFairPlayKextBase, kernelBase: 0xfffffe0007004000}},
+			standalone:  true,
+		})
+		if err != nil {
+			res := <-adidCh
+			if res.machine != nil {
+				_ = res.machine.Close()
+			}
+
+			return nil, fmt.Errorf("open modern FairPlay kernel client: %w", err)
+		}
+
+		copy(kernel.services.hostUUID[:], identifier)
+	}
+
+	adidRes := <-adidCh
+	if adidRes.err != nil {
+		if kernel != nil {
+			_ = kernel.Close()
+		}
+
+		return nil, fmt.Errorf("open modern ADI daemon: %w", adidRes.err)
+	}
+
+	daemon := adidRes.machine
+	copy(daemon.services.hostUUID[:], identifier)
+
+	if len(state) != 0 {
+		daemon.services.adiFiles[modernADIStatePath] = append([]byte(nil), state...)
+	}
+
+	adi := &ModernADI{daemon: daemon, kernel: kernel}
+	daemon.services.fairPlayHandler = adi.handleFairPlayMessage
+
+	initDaemonErr := make(chan error, 1)
+
+	go func() {
+		initDaemonErr <- adi.initializeDaemon()
+	}()
+
+	if kernel != nil {
+		if err := adi.initializeFairPlayKernel(); err != nil {
+			<-initDaemonErr
+
+			_ = adi.Close()
+
+			return nil, err
+		}
+	}
+
+	if err := <-initDaemonErr; err != nil {
+		_ = adi.Close()
+
+		return nil, err
+	}
+
+	return adi, nil
+}
+
 func OpenModernADI(ctx context.Context, bundle assets.Bundle, identifier, state []byte) (*ModernADI, error) {
 	if len(identifier) != 16 {
 		return nil, errors.New("modern ADI host UUID must be 16 bytes")
 	}
 
-	runtime, _, err := openRuntime(ctx, bundle, runtimeOptions{
-		extraImages: []imageSpec{{name: "commerce", data: bundle.Commerce, base: storeAgentBase}},
-		shims:       shimOptions{zeroReturnAliases: storeAgentZeroReturnAliases},
-	})
-	if err != nil {
-		return nil, err
+	var (
+		runtime, daemon, fairplay, kernel             *Machine
+		runtimeErr, daemonErr, fairplayErr, kernelErr error
+		wg                                            sync.WaitGroup
+	)
+
+	wg.Add(3)
+
+	go func() {
+		defer wg.Done()
+
+		runtime, _, runtimeErr = openRuntime(ctx, bundle, runtimeOptions{
+			extraImages: []imageSpec{{name: "commerce", data: bundle.Commerce, base: storeAgentBase}},
+			shims:       shimOptions{zeroReturnAliases: storeAgentZeroReturnAliases},
+		})
+	}()
+
+	go func() {
+		defer wg.Done()
+
+		daemon, _, daemonErr = openRuntime(ctx, bundle, runtimeOptions{
+			extraImages: []imageSpec{{name: "adid", data: bundle.ADID, base: modernADIDBase}},
+			shims:       shimOptions{pauseRunLoop: true},
+			standalone:  true,
+		})
+	}()
+
+	go func() {
+		defer wg.Done()
+
+		fairplay, _, fairplayErr = openRuntime(ctx, bundle, runtimeOptions{
+			extraImages: []imageSpec{{name: "fairplayd", data: bundle.FairPlayD, base: modernFairPlayDBase}},
+			shims:       shimOptions{pauseRunLoop: true},
+			standalone:  true,
+		})
+	}()
+
+	if len(bundle.FairPlayKext) != 0 {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			kernel, _, kernelErr = openRuntime(ctx, bundle, runtimeOptions{
+				extraImages: []imageSpec{{name: "FairPlayIOKit", data: bundle.FairPlayKext, base: modernFairPlayKextBase, kernelBase: 0xfffffe0007004000}},
+				standalone:  true,
+			})
+		}()
 	}
 
+	wg.Wait()
+
+	adi := &ModernADI{runtime: runtime, daemon: daemon, fairplay: fairplay, kernel: kernel}
 	ready := false
 
 	defer func() {
 		if !ready {
-			_ = runtime.Close()
+			_ = adi.Close()
 		}
 	}()
 
-	daemon, _, err := openRuntime(ctx, bundle, runtimeOptions{
-		extraImages: []imageSpec{{name: "adid", data: bundle.ADID, base: modernADIDBase}},
-		shims:       shimOptions{pauseRunLoop: true},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("open modern ADI daemon: %w", err)
+	if runtimeErr != nil {
+		return nil, runtimeErr
 	}
 
-	defer func() {
-		if !ready {
-			_ = daemon.Close()
-		}
-	}()
-
-	fairplay, _, err := openRuntime(ctx, bundle, runtimeOptions{
-		extraImages: []imageSpec{{name: "fairplayd", data: bundle.FairPlayD, base: modernFairPlayDBase}},
-		shims:       shimOptions{pauseRunLoop: true},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("open modern FairPlay daemon: %w", err)
+	if daemonErr != nil {
+		return nil, fmt.Errorf("open modern ADI daemon: %w", daemonErr)
 	}
 
-	defer func() {
-		if !ready {
-			_ = fairplay.Close()
-		}
-	}()
+	if fairplayErr != nil {
+		return nil, fmt.Errorf("open modern FairPlay daemon: %w", fairplayErr)
+	}
+
+	if kernelErr != nil {
+		return nil, fmt.Errorf("open modern FairPlay kernel client: %w", kernelErr)
+	}
+
 	copy(runtime.services.hostUUID[:], identifier)
 	copy(daemon.services.hostUUID[:], identifier)
 	copy(fairplay.services.hostUUID[:], identifier)
@@ -98,26 +222,8 @@ func OpenModernADI(ctx context.Context, bundle assets.Bundle, identifier, state 
 		daemon.services.adiFiles[modernADIStatePath] = append([]byte(nil), state...)
 	}
 
-	var kernel *Machine
-	if len(bundle.FairPlayKext) != 0 {
-		kernel, _, err = openRuntime(ctx, bundle, runtimeOptions{
-			extraImages: []imageSpec{{name: "FairPlayIOKit", data: bundle.FairPlayKext, base: modernFairPlayKextBase, kernelBase: 0xfffffe0007004000}},
-		})
-		if err != nil {
-			return nil, fmt.Errorf("open modern FairPlay kernel client: %w", err)
-		}
-
-		defer func() {
-			if !ready {
-				_ = kernel.Close()
-			}
-		}()
-		copy(kernel.services.hostUUID[:], identifier)
-	}
-
-	adi := &ModernADI{runtime: runtime, daemon: daemon, fairplay: fairplay, kernel: kernel}
-
 	if kernel != nil {
+		copy(kernel.services.hostUUID[:], identifier)
 		kernel.services.machRPCHandler = adi.handleFairPlayMachRPC
 
 		if err := adi.initializeFairPlayKernel(); err != nil {
@@ -127,7 +233,7 @@ func OpenModernADI(ctx context.Context, bundle assets.Bundle, identifier, state 
 
 	fairplay.services.fairPlayHandler = adi.handleFairPlayMessage
 
-	if _, err = fairplay.invoke(modernFairPlayDEntry, 0, 0, 0); err != nil {
+	if _, err := fairplay.invoke(modernFairPlayDEntry, 0, 0, 0); err != nil {
 		return nil, fmt.Errorf("initialize modern FairPlay daemon: %w", err)
 	}
 
@@ -613,7 +719,7 @@ func (a *ModernADI) readOutput(pointerField, lengthField uint64) ([]byte, error)
 }
 
 func (a *ModernADI) State() ([]byte, error) {
-	if a == nil || a.runtime == nil {
+	if a == nil || a.daemon == nil {
 		return nil, errors.New("modern ADI runtime is unavailable")
 	}
 
@@ -631,13 +737,13 @@ func (a *ModernADI) State() ([]byte, error) {
 }
 
 func (a *ModernADI) Close() error {
-	if a == nil || a.runtime == nil {
+	if a == nil || (a.runtime == nil && a.daemon == nil && a.fairplay == nil && a.kernel == nil) {
 		return nil
 	}
 
 	var err error
 
-	if a.storeGlobal != 0 {
+	if a.runtime != nil && a.storeGlobal != 0 {
 		if status, closeErr := a.runtime.invoke(storeAgentGlobalClose, uint64(a.storeGlobal)); closeErr != nil {
 			err = errors.Join(err, fmt.Errorf("close FairPlay keybag context: %w", closeErr))
 		} else if int32(status) != 0 {
@@ -645,9 +751,17 @@ func (a *ModernADI) Close() error {
 		}
 	}
 
-	err = errors.Join(err, a.runtime.Close())
-	err = errors.Join(err, a.daemon.Close())
-	err = errors.Join(err, a.fairplay.Close())
+	if a.runtime != nil {
+		err = errors.Join(err, a.runtime.Close())
+	}
+
+	if a.daemon != nil {
+		err = errors.Join(err, a.daemon.Close())
+	}
+
+	if a.fairplay != nil {
+		err = errors.Join(err, a.fairplay.Close())
+	}
 
 	if a.kernel != nil {
 		err = errors.Join(err, a.kernel.Close())

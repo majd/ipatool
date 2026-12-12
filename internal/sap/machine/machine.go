@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/majd/ipatool/v2/internal/sap/assets"
@@ -68,6 +69,7 @@ type imageSpec struct {
 type runtimeOptions struct {
 	extraImages []imageSpec
 	shims       shimOptions
+	standalone  bool
 }
 
 func Open(ctx context.Context, bundle assets.Bundle) (*Machine, error) {
@@ -97,68 +99,97 @@ func openRuntime(ctx context.Context, bundle assets.Bundle, options runtimeOptio
 	}
 
 	imageSpecs := make([]imageSpec, 0, 2+len(options.extraImages))
-	imageSpecs = append(imageSpecs,
-		imageSpec{name: "CoreFP", data: bundle.CoreFP, base: coreFPBase},
-		imageSpec{
-			name:      "AppleMediaServices",
-			data:      bundle.AppleMediaServices,
-			prelinked: macOS27SharedCacheFunctions,
-			slots:     macOS27SharedCacheSlots,
-			functions: macOS27SharedCacheFunctions,
-		},
-	)
+	if !options.standalone {
+		imageSpecs = append(imageSpecs,
+			imageSpec{name: "CoreFP", data: bundle.CoreFP, base: coreFPBase},
+			imageSpec{
+				name:      "AppleMediaServices",
+				data:      bundle.AppleMediaServices,
+				prelinked: macOS27SharedCacheFunctions,
+				slots:     macOS27SharedCacheSlots,
+				functions: macOS27SharedCacheFunctions,
+			},
+		)
+	}
+
 	imageSpecs = append(imageSpecs, options.extraImages...)
+
+	type imageResult struct {
+		name  string
+		image *machimage.Image
+		err   error
+	}
+
+	imageResults := make([]imageResult, len(imageSpecs))
+
+	var imageWG sync.WaitGroup
+
+	for i, spec := range imageSpecs {
+		imageWG.Add(1)
+
+		go func(idx int, s imageSpec) {
+			defer imageWG.Done()
+
+			var (
+				image *machimage.Image
+				err   error
+			)
+
+			if digest, ok := assets.Digest(s.name); ok {
+				image, err = machimage.OpenSharedVerified(s.name, s.data, digest)
+			} else {
+				image, err = machimage.OpenShared(s.name, s.data)
+			}
+
+			imageResults[idx] = imageResult{name: s.name, image: image, err: err}
+		}(i, spec)
+	}
+
+	type engineResult struct {
+		engine *unicorn.Engine
+		err    error
+	}
+
+	engineCh := make(chan engineResult, 1)
+
+	go func() {
+		eng, engErr := unicorn.New(ctx)
+		engineCh <- engineResult{engine: eng, err: engErr}
+	}()
+
+	imageWG.Wait()
 
 	images := make(map[string]*machimage.Image, len(imageSpecs))
 
-	for _, spec := range imageSpecs {
-		image, err := machimage.OpenShared(spec.name, spec.data)
-		if err != nil {
-			return nil, nil, fmt.Errorf("open %s image: %w", spec.name, err)
+	var firstImageErr error
+
+	for _, res := range imageResults {
+		if res.err != nil {
+			if firstImageErr == nil {
+				firstImageErr = fmt.Errorf("open %s image: %w", res.name, res.err)
+			}
+
+			continue
 		}
 
-		images[spec.name] = image
+		images[res.name] = res.image
 	}
 
-	exports := make(map[string]uint64)
-	coreExports := make(map[string]uint64, len(coreExportNames))
-	coreFP := images["CoreFP"]
+	engRes := <-engineCh
 
-	for _, name := range coreExportNames {
-		address, err := coreFP.Export(name, coreFPBase)
-		if err != nil {
-			return nil, nil, fmt.Errorf("resolve CoreFP export %s: %w", name, err)
+	if firstImageErr != nil {
+		if engRes.engine != nil {
+			_ = engRes.engine.Close()
 		}
 
-		exports[name] = address
-		coreExports[name] = address
+		return nil, nil, firstImageErr
 	}
 
-	appleMediaServices := images["AppleMediaServices"]
-	for _, name := range []string{
-		"_cp2g1b9ro",
-		"_Mib5yocT",
-		"_Fc3vhtJDvr",
-		"_IPaI1oem5iL",
-		"_jEHf8Xzsv8K",
-	} {
-		address, err := appleMediaServices.Export(name, appleMediaServices.Base())
-		if err != nil {
-			return nil, nil, fmt.Errorf("resolve AppleMediaServices export %s: %w", name, err)
-		}
-
-		exports[name] = address
+	if engRes.err != nil {
+		return nil, nil, fmt.Errorf("create Unicorn engine: %w", engRes.err)
 	}
 
-	if err := ctx.Err(); err != nil {
-		return nil, nil, fmt.Errorf("open SAP runtime: %w", err)
-	}
-
-	engine, err := unicorn.New(ctx)
-	if err != nil {
-		return nil, nil, fmt.Errorf("create Unicorn engine: %w", err)
-	}
-
+	engine := engRes.engine
 	machine := &Machine{engine: engine, arm64: newARM64Compatibility(engine)}
 	ready := false
 
@@ -167,6 +198,43 @@ func openRuntime(ctx context.Context, bundle assets.Bundle, options runtimeOptio
 			_ = machine.Close()
 		}
 	}()
+
+	exports := make(map[string]uint64)
+	coreExports := make(map[string]uint64, len(coreExportNames))
+
+	if !options.standalone {
+		coreFP := images["CoreFP"]
+
+		for _, name := range coreExportNames {
+			address, err := coreFP.Export(name, coreFPBase)
+			if err != nil {
+				return nil, nil, fmt.Errorf("resolve CoreFP export %s: %w", name, err)
+			}
+
+			exports[name] = address
+			coreExports[name] = address
+		}
+
+		appleMediaServices := images["AppleMediaServices"]
+		for _, name := range []string{
+			"_cp2g1b9ro",
+			"_Mib5yocT",
+			"_Fc3vhtJDvr",
+			"_IPaI1oem5iL",
+			"_jEHf8Xzsv8K",
+		} {
+			address, err := appleMediaServices.Export(name, appleMediaServices.Base())
+			if err != nil {
+				return nil, nil, fmt.Errorf("resolve AppleMediaServices export %s: %w", name, err)
+			}
+
+			exports[name] = address
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, nil, fmt.Errorf("open SAP runtime: %w", err)
+	}
 
 	for _, region := range []struct {
 		address uint64
@@ -186,10 +254,12 @@ func openRuntime(ctx context.Context, bundle assets.Bundle, options runtimeOptio
 		return nil, nil, fmt.Errorf("write SAP guest return instruction: %w", err)
 	}
 
-	machine.services, err = newShimsWithOptions(engine, coreExports, bundle.CoreFPICXS, options.shims)
+	services, err := newShimsWithOptions(engine, coreExports, bundle.CoreFPICXS, options.shims)
 	if err != nil {
 		return nil, nil, err
 	}
+
+	machine.services = services
 
 	resolver := func(name string) (uint64, error) {
 		if address, ok := exports[name]; ok {

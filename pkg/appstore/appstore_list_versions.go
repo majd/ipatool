@@ -36,6 +36,8 @@ func (t *appstore) ListVersions(input ListVersionsInput) (ListVersionsOutput, er
 		return ListVersionsOutput{}, fmt.Errorf("failed to get mac address: %w", err)
 	}
 
+	t.prewarmStoreAMD(input.Context)
+
 	guid := strings.ReplaceAll(strings.ToUpper(macAddr), ":", "")
 
 	var externalVersionID string

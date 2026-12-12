@@ -72,6 +72,16 @@ func (t *appstore) bag(guid string) (BagOutput, error) {
 
 // Service endpoint discovery does not require the authentication-specific SAP configuration.
 func (t *appstore) fetchURLBag(guid string) (urlBag, error) {
+	if t.authBackend != nil {
+		t.bagMu.Lock()
+		cached, ok := t.cachedBags[guid]
+		t.bagMu.Unlock()
+
+		if ok {
+			return cached, nil
+		}
+	}
+
 	res, err := t.bagClient.Send(t.bagRequest(guid))
 	if err != nil {
 		return urlBag{}, fmt.Errorf("failed to send http request: %w", err)
@@ -90,24 +100,34 @@ func (t *appstore) fetchURLBag(guid string) (urlBag, error) {
 		bag.TermsCheckEndpoint = res.Data.TermsCheckEndpoint
 	}
 
-	if bag.AuthEndpoint != "" || bag.EntDownloadEndpoint != "" ||
-		bag.RedownloadEndpoint != "" || bag.UpdateEndpoint != "" ||
-		bag.SAPSetupEndpoint != "" || bag.SAPSetupCertEndpoint != "" ||
-		bag.SAPVersion != "" {
-		return bag, nil
+	if bag.AuthEndpoint == "" && bag.EntDownloadEndpoint == "" &&
+		bag.RedownloadEndpoint == "" && bag.UpdateEndpoint == "" &&
+		bag.SAPSetupEndpoint == "" && bag.SAPSetupCertEndpoint == "" &&
+		bag.SAPVersion == "" {
+		bag = urlBag{
+			AuthEndpoint:         res.Data.AuthEndpoint,
+			EntDownloadEndpoint:  res.Data.EntDownloadEndpoint,
+			RedownloadEndpoint:   res.Data.RedownloadEndpoint,
+			UpdateEndpoint:       res.Data.UpdateEndpoint,
+			SAPSetupEndpoint:     res.Data.SAPSetupEndpoint,
+			SAPSetupCertEndpoint: res.Data.SAPSetupCertEndpoint,
+			SAPVersion:           res.Data.SAPVersion,
+			TermsInfoEndpoint:    bag.TermsInfoEndpoint,
+			TermsCheckEndpoint:   bag.TermsCheckEndpoint,
+		}
 	}
 
-	return urlBag{
-		AuthEndpoint:         res.Data.AuthEndpoint,
-		EntDownloadEndpoint:  res.Data.EntDownloadEndpoint,
-		RedownloadEndpoint:   res.Data.RedownloadEndpoint,
-		UpdateEndpoint:       res.Data.UpdateEndpoint,
-		SAPSetupEndpoint:     res.Data.SAPSetupEndpoint,
-		SAPSetupCertEndpoint: res.Data.SAPSetupCertEndpoint,
-		SAPVersion:           res.Data.SAPVersion,
-		TermsInfoEndpoint:    bag.TermsInfoEndpoint,
-		TermsCheckEndpoint:   bag.TermsCheckEndpoint,
-	}, nil
+	if t.authBackend != nil {
+		t.bagMu.Lock()
+		if t.cachedBags == nil {
+			t.cachedBags = make(map[string]urlBag)
+		}
+
+		t.cachedBags[guid] = bag
+		t.bagMu.Unlock()
+	}
+
+	return bag, nil
 }
 
 type bagResult struct {

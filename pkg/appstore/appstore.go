@@ -69,7 +69,12 @@ type appstore struct {
 	authHTTP               *gohttp.Client
 	authStateMu            sync.Mutex
 	anisetteState          []byte
+	anisetteLoaded         bool
 	authenticationHeaders  gohttp.Header
+	amdSession             *storeauth.StoreAMDSession
+	amdWarmup              *amdWarmupState
+	bagMu                  sync.Mutex
+	cachedBags             map[string]urlBag
 }
 
 type Args struct {

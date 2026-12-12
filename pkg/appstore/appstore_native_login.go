@@ -15,6 +15,7 @@ const anisetteKeychainKey = "anisette-v4"
 func (t *appstore) nativeLogin(input LoginInput) (LoginOutput, error) {
 	t.authStateMu.Lock()
 	defer t.authStateMu.Unlock()
+	t.resetStoreAMDSessionLocked()
 	if len(t.anisetteState) == 0 && t.keychain != nil {
 		t.anisetteState, _ = t.keychain.Get(anisetteKeychainKey)
 	}

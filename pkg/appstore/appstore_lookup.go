@@ -1,6 +1,7 @@
 package appstore
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	gohttp "net/http"
@@ -25,6 +26,8 @@ type LookupOutput struct {
 }
 
 func (t *appstore) Lookup(input LookupInput) (LookupOutput, error) {
+	t.prewarmStoreAMD(context.Background())
+
 	countryCode, err := t.countryCodeFromStoreFront(input.Account.StoreFront)
 	if err != nil {
 		return LookupOutput{}, fmt.Errorf("failed to resolve the country code: %w", err)
