@@ -33,13 +33,40 @@ func NewSigner(ctx context.Context, config Config) (ActionSigner, error) {
 		return nil, err
 	}
 
-	bundle, err := assets.Load(ctx)
+	protocol := setupProtocol{client: &http.Client{Timeout: 30 * time.Second}}
+	if config.HTTPClient != nil {
+		protocol.client = config.HTTPClient
+	}
+
+	type certResult struct {
+		data []byte
+		err  error
+	}
+
+	certCtx, cancelCert := context.WithCancel(ctx)
+	certCh := make(chan certResult, 1)
+
+	go func() {
+		cert, certErr := protocol.certificate(certCtx, config.CertificateURL)
+		certCh <- certResult{data: cert, err: certErr}
+	}()
+
+	waitCert := func() {
+		cancelCert()
+		<-certCh
+	}
+
+	bundle, err := assets.LoadSAP(ctx)
 	if err != nil {
+		waitCert()
+
 		return nil, fmt.Errorf("load Apple SAP assets: %w", err)
 	}
 
 	guest, err := machine.Open(ctx, bundle)
 	if err != nil {
+		waitCert()
+
 		return nil, fmt.Errorf("start Apple SAP runtime: %w", err)
 	}
 
@@ -57,18 +84,20 @@ func NewSigner(ctx context.Context, config Config) (ActionSigner, error) {
 
 	signer.context, err = guest.Initialize(signer.hardware)
 	if err != nil {
+		waitCert()
+
 		return nil, fmt.Errorf("initialize Apple SAP session: %w", err)
 	}
 
-	protocol := setupProtocol{client: &http.Client{Timeout: 30 * time.Second}}
-	if config.HTTPClient != nil {
-		protocol.client = config.HTTPClient
+	certRes := <-certCh
+
+	cancelCert()
+
+	if certRes.err != nil {
+		return nil, certRes.err
 	}
 
-	certificate, err := protocol.certificate(ctx, config.CertificateURL)
-	if err != nil {
-		return nil, err
-	}
+	certificate := certRes.data
 
 	request, state, err := guest.Exchange(config.Version, signer.hardware, signer.context, certificate)
 	if err != nil {

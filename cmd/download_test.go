@@ -80,6 +80,18 @@ var _ = Describe("Download command", func() {
 		Expect(cmd.Flag("platform").Usage).To(ContainSubstring("macos"))
 	})
 
+	It("skips sinf replication when already applied during download", func() {
+		replicator := &fakeSinfReplicator{}
+		err := replicateDownloadSinf(replicator, appstore.PlatformIPhone, appstore.DownloadOutput{
+			DestinationPath: "app.ipa",
+			Sinfs:           []appstore.Sinf{{Data: []byte("sinf")}},
+			SinfsApplied:    true,
+		})
+
+		Expect(err).ToNot(HaveOccurred())
+		Expect(replicator.called).To(BeFalse())
+	})
+
 	It("skips sinf replication for macOS packages", func() {
 		replicator := &fakeSinfReplicator{}
 		err := replicateDownloadSinf(replicator, appstore.PlatformMacOS, appstore.DownloadOutput{

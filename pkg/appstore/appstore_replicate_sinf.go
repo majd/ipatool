@@ -2,6 +2,7 @@ package appstore
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -66,7 +67,14 @@ func (t *appstore) writeReplicatedZip(input ReplicateSinfInput, tmpPath string) 
 		}
 	}()
 
-	zipWriter := zip.NewWriter(tmpFile)
+	tmpBuf := bufio.NewWriterSize(tmpFile, 256*1024)
+	defer func() {
+		if flushErr := tmpBuf.Flush(); flushErr != nil {
+			err = joinCleanupError(err, "failed to flush replicated file", flushErr)
+		}
+	}()
+
+	zipWriter := zip.NewWriter(tmpBuf)
 	defer func() {
 		if closeErr := zipWriter.Close(); closeErr != nil {
 			err = joinCleanupError(err, "failed to close zip writer", closeErr)
@@ -84,6 +92,10 @@ func (t *appstore) writeReplicatedZip(input ReplicateSinfInput, tmpPath string) 
 		return nil
 	}
 
+	return t.writeSinfs(zipReader, zipWriter, input.Sinfs)
+}
+
+func (t *appstore) writeSinfs(zipReader *zip.ReadCloser, zipWriter *zip.Writer, sinfs []Sinf) error {
 	bundleName, err := t.readBundleName(zipReader)
 	if err != nil {
 		return fmt.Errorf("failed to read bundle name: %w", err)
@@ -100,9 +112,9 @@ func (t *appstore) writeReplicatedZip(input ReplicateSinfInput, tmpPath string) 
 	}
 
 	if manifest != nil {
-		err = t.replicateSinfFromManifest(*manifest, zipWriter, input.Sinfs, bundleName)
+		err = t.replicateSinfFromManifest(*manifest, zipWriter, sinfs, bundleName)
 	} else {
-		err = t.replicateSinfFromInfo(*info, zipWriter, input.Sinfs, bundleName)
+		err = t.replicateSinfFromInfo(*info, zipWriter, sinfs, bundleName)
 	}
 
 	if err != nil {
@@ -186,6 +198,8 @@ func (t *appstore) replicateZip(src *zip.ReadCloser, dst *zip.Writer, sourcePath
 		return fmt.Errorf("failed to read zip directory: %w", err)
 	}
 
+	copyBuf := make([]byte, 256*1024)
+
 	for _, file := range src.File {
 		srcFile, err := file.OpenRaw()
 		if err != nil {
@@ -218,7 +232,7 @@ func (t *appstore) replicateZip(src *zip.ReadCloser, dst *zip.Writer, sourcePath
 		// for the central directory written by Close. Keep the two extras distinct.
 		header.Extra = zipExtraWithoutZIP64(file.Extra)
 
-		_, err = io.Copy(dstFile, srcFile)
+		_, err = io.CopyBuffer(dstFile, srcFile, copyBuf)
 		if err != nil {
 			return fmt.Errorf("failed to copy file: %w", err)
 		}
