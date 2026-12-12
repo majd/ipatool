@@ -14,6 +14,11 @@ func (t *appstore) Revoke() error {
 		accountErr = fmt.Errorf("failed to remove account from keychain: %w", accountErr)
 	}
 
+	t.authStateMu.Lock()
+	t.resetStoreAMDSessionLocked()
+	t.anisetteState = nil
+	t.authStateMu.Unlock()
+
 	t.kbsyncCache.mu.Lock()
 	defer t.kbsyncCache.mu.Unlock()
 

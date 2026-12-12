@@ -59,18 +59,49 @@ func AnisetteHeaders(ctx context.Context, client *http.Client, encoded []byte) (
 	state.Provisioning = nil
 	state.RoutingInfo = 0
 
+	// Overlap the initial startMachineProvisioning round-trip with loading
+	// assets and booting the emulated ModernADI runtime.
+	type startResult struct {
+		response map[string]any
+		err      error
+	}
+
+	startCtx, cancelStart := context.WithCancel(ctx)
+	startCh := make(chan startResult, 1)
+
+	go func() {
+		start, startErr := sendMachineProvisioning(startCtx, client, machineStartURL, state.Identifier, map[string]any{})
+		startCh <- startResult{response: start, err: startErr}
+	}()
+
+	waitStart := func() {
+		cancelStart()
+		<-startCh
+	}
+
 	bundle, err := assets.Load(ctx)
 	if err != nil {
+		waitStart()
+
 		return nil, nil, fmt.Errorf("load anisette assets: %w", err)
 	}
 
 	adi, err := machine.OpenModernADI(ctx, bundle, state.Identifier, nil)
 	if err != nil {
+		waitStart()
+
 		return nil, nil, fmt.Errorf("open anisette runtime: %w", err)
 	}
 	defer func() { _ = adi.Close() }()
 
-	if err = provisionMachine(ctx, client, state, adi); err != nil {
+	startRes := <-startCh
+	cancelStart()
+
+	if startRes.err != nil {
+		return nil, nil, startRes.err
+	}
+
+	if err = provisionMachineWithStart(ctx, client, state, adi, startRes.response); err != nil {
 		return nil, nil, err
 	}
 
@@ -92,12 +123,7 @@ func AnisetteHeaders(ctx context.Context, client *http.Client, encoded []byte) (
 	return anisetteHeaders(state, otp, mid), updated, nil
 }
 
-func provisionMachine(ctx context.Context, client *http.Client, state *anisetteState, adi *machine.ModernADI) error {
-	start, err := sendMachineProvisioning(ctx, client, machineStartURL, state.Identifier, map[string]any{})
-	if err != nil {
-		return err
-	}
-
+func provisionMachineWithStart(ctx context.Context, client *http.Client, state *anisetteState, adi *machine.ModernADI, start map[string]any) error {
 	spim, err := decodeProvisioningField(start, "spim")
 	if err != nil {
 		return err

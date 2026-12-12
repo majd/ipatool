@@ -38,6 +38,8 @@ func (t *appstore) GetVersionMetadata(input GetVersionMetadataInput) (GetVersion
 		return GetVersionMetadataOutput{}, fmt.Errorf("failed to get mac address: %w", err)
 	}
 
+	t.prewarmStoreAMD(input.Context)
+
 	guid := strings.ReplaceAll(strings.ToUpper(macAddr), ":", "")
 
 	res, _, err := t.sendDownloadProduct(input.Context, input.Account, input.App, guid, input.VersionID, platform)
