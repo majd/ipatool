@@ -20,8 +20,23 @@ import (
 )
 
 var (
-	ErrAuthCodeRequired = errors.New("auth code is required")
+	ErrAuthCodeRequired   = errors.New("auth code is required")
+	ErrInvalidAuthCode    = errors.New("invalid or expired 2FA code")
+	ErrInvalidCredentials = errors.New("invalid credentials")
 )
+
+type sentinelError struct {
+	target  error
+	message string
+}
+
+func (e sentinelError) Error() string {
+	return e.message
+}
+
+func (e sentinelError) Is(target error) bool {
+	return target == e.target
+}
 
 type authenticationMachineActionError struct {
 	action string
@@ -53,6 +68,13 @@ type LoginOutput struct {
 }
 
 func (t *appstore) Login(input LoginInput) (LoginOutput, error) {
+	authCode, err := normalizeAuthCode(input.AuthCode)
+	if err != nil {
+		return LoginOutput{}, err
+	}
+
+	input.AuthCode = authCode
+
 	if t.authBackend != nil {
 		return t.nativeLogin(input)
 	}
@@ -61,13 +83,10 @@ func (t *appstore) Login(input LoginInput) (LoginOutput, error) {
 }
 
 func (t *appstore) legacyLogin(input LoginInput) (LoginOutput, error) {
-	authCode, err := normalizeAuthCode(input.AuthCode)
-	if err != nil {
-		return LoginOutput{}, err
-	}
+	authCode := input.AuthCode
 
 	if countryCode := phoneNumberStorefrontCountryCode(input.Email); countryCode != "" {
-		if _, err = t.discoverStorefrontID(countryCode); err != nil {
+		if _, err := t.discoverStorefrontID(countryCode); err != nil {
 			return LoginOutput{}, fmt.Errorf("failed to discover storefronts: %w", err)
 		}
 	}
@@ -143,7 +162,10 @@ func normalizeAuthCode(code string) (string, error) {
 		return r
 	}, code)
 	if len(code) != 6 || strings.IndexFunc(code, func(r rune) bool { return r < '0' || r > '9' }) != -1 {
-		return "", errors.New("2FA code must contain exactly six digits")
+		return "", sentinelError{
+			target:  ErrInvalidAuthCode,
+			message: "2FA code must contain exactly six digits",
+		}
 	}
 
 	return code, nil
@@ -417,15 +439,33 @@ func (t *appstore) parseLoginResponse(res *http.Result[loginResult], attempt int
 		if authCode == "" {
 			err = ErrAuthCodeRequired
 		} else {
-			err = errors.New("apple did not complete verification; try a fresh 2FA code")
+			err = NewErrorWithMetadata(
+				sentinelError{
+					target:  ErrInvalidAuthCode,
+					message: "apple did not complete verification; try a fresh 2FA code",
+				},
+				res,
+			)
 		}
 	} else if res.Data.FailureType == "" && res.Data.CustomerMessage == CustomerMessageAccountDisabled {
 		err = NewErrorWithMetadata(errors.New("account is disabled"), res)
+	} else if res.Data.FailureType == FailureTypeInvalidCredentials {
+		if res.Data.CustomerMessage != "" {
+			err = NewErrorWithMetadata(
+				sentinelError{
+					target:  ErrInvalidCredentials,
+					message: res.Data.CustomerMessage,
+				},
+				res,
+			)
+		} else {
+			err = NewErrorWithMetadata(ErrInvalidCredentials, res)
+		}
 	} else if res.Data.FailureType != "" {
 		if res.Data.CustomerMessage != "" {
 			err = NewErrorWithMetadata(errors.New(res.Data.CustomerMessage), res)
 		} else {
-			err = NewErrorWithMetadata(errors.New("something went wrong"), res)
+			err = NewErrorWithMetadata(fmt.Errorf("something went wrong (failureType: %s)", res.Data.FailureType), res)
 		}
 	} else if res.StatusCode != gohttp.StatusOK || res.Data.PasswordToken == "" {
 		err = fmt.Errorf("apple returned no usable authentication response (HTTP %d): missing account credentials or unexpected status; try again later or from another network", res.StatusCode)

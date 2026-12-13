@@ -46,3 +46,21 @@ var _ = Describe("Masked input", func() {
 		Entry("Ctrl-D", "secret\x04"),
 	)
 })
+
+var _ = Describe("Line input", func() {
+	It("reads consecutive lines without consuming subsequent input", func() {
+		reader := strings.NewReader("first\nsecond\r\nthird\n")
+
+		first, err := readLine(reader)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(first).To(Equal("first"))
+
+		second, err := readLine(reader)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(second).To(Equal("second"))
+
+		third, err := readLine(reader)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(third).To(Equal("third"))
+	})
+})

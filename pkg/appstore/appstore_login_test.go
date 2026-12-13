@@ -65,6 +65,7 @@ var _ = Describe("AppStore (Login)", func() {
 		_, err := as.Login(LoginInput{AuthCode: code})
 
 		Expect(err).To(MatchError("2FA code must contain exactly six digits"))
+		Expect(errors.Is(err, ErrInvalidAuthCode)).To(BeTrue())
 	},
 		Entry("whitespace only", " \t\r\n"),
 		Entry("too short", "12345"),
@@ -266,11 +267,49 @@ var _ = Describe("AppStore (Login)", func() {
 					Times(2)
 			})
 
-			It("retries once then returns an error", func() {
+			It("retries once then returns ErrInvalidCredentials", func() {
 				_, err := as.Login(LoginInput{
 					Password: testPassword,
 				})
-				Expect(err).To(HaveOccurred())
+				Expect(err).To(MatchError("invalid credentials"))
+				Expect(errors.Is(err, ErrInvalidCredentials)).To(BeTrue())
+				Expect(errors.Is(err, ErrInvalidAuthCode)).To(BeFalse())
+			})
+
+			It("does not report ErrInvalidAuthCode when a code was supplied", func() {
+				_, err := as.Login(LoginInput{
+					Password: testPassword,
+					AuthCode: "123456",
+				})
+				Expect(err).To(MatchError("invalid credentials"))
+				Expect(errors.Is(err, ErrInvalidCredentials)).To(BeTrue())
+				Expect(errors.Is(err, ErrInvalidAuthCode)).To(BeFalse())
+			})
+		})
+
+		When("store API returns invalid credentials with a customer message", func() {
+			const customerMessage = "Your Apple ID or password was entered incorrectly."
+
+			BeforeEach(func() {
+				mockClient.EXPECT().
+					Send(gomock.Any()).
+					Return(http.Result[loginResult]{
+						Data: loginResult{
+							FailureType:     FailureTypeInvalidCredentials,
+							CustomerMessage: customerMessage,
+						},
+					}, nil).
+					Times(2)
+			})
+
+			It("preserves the customer message while matching ErrInvalidCredentials", func() {
+				_, err := as.Login(LoginInput{
+					Password: testPassword,
+					AuthCode: "123456",
+				})
+				Expect(err).To(MatchError(customerMessage))
+				Expect(errors.Is(err, ErrInvalidCredentials)).To(BeTrue())
+				Expect(errors.Is(err, ErrInvalidAuthCode)).To(BeFalse())
 			})
 		})
 
@@ -285,11 +324,11 @@ var _ = Describe("AppStore (Login)", func() {
 					}, nil)
 			})
 
-			It("returns error", func() {
+			It("includes the failure type in the error", func() {
 				_, err := as.Login(LoginInput{
 					Password: testPassword,
 				})
-				Expect(err).To(HaveOccurred())
+				Expect(err).To(MatchError("something went wrong (failureType: random-error)"))
 			})
 		})
 
@@ -367,7 +406,11 @@ var _ = Describe("AppStore (Login)", func() {
 				_, err := as.Login(LoginInput{Password: testPassword, AuthCode: "123456"})
 
 				Expect(err).To(MatchError("apple did not complete verification; try a fresh 2FA code"))
+				Expect(errors.Is(err, ErrInvalidAuthCode)).To(BeTrue())
 				Expect(errors.Is(err, ErrAuthCodeRequired)).To(BeFalse())
+
+				var appErr *Error
+				Expect(errors.As(err, &appErr)).To(BeTrue())
 			})
 		})
 
