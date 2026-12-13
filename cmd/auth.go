@@ -3,12 +3,12 @@ package cmd
 import (
 	"errors"
 	"fmt"
-	"time"
 
-	"github.com/avast/retry-go"
 	"github.com/majd/ipatool/v2/pkg/appstore"
 	"github.com/spf13/cobra"
 )
+
+const maxAuthCodeAttempts = 3
 
 func authCmd() *cobra.Command {
 	cmd := &cobra.Command{
@@ -23,6 +23,7 @@ func authCmd() *cobra.Command {
 	return cmd
 }
 
+// nolint:wrapcheck
 func loginCmd() *cobra.Command {
 	var email, password, authCode string
 
@@ -58,18 +59,14 @@ func loginCmd() *cobra.Command {
 
 			dependencies.Logger.Log().Msg("preparing authentication; the first login may take a few minutes")
 
-			var lastErr error
+			authCodeRequested := false
+			authCodeAttempts := 0
 
-			// nolint:wrapcheck
-			return retry.Do(func() error {
-				if errors.Is(lastErr, appstore.ErrAuthCodeRequired) && interactive {
-					var err error
-					authCode, err = readPrompt("enter 2FA code: ", false)
-					if err != nil {
-						return fmt.Errorf("failed to read auth code: %w", err)
-					}
-				}
+			if authCode != "" {
+				authCodeAttempts = 1
+			}
 
+			for {
 				dependencies.Logger.Verbose().
 					Str("email", email).
 					Bool("authCodeProvided", authCode != "").
@@ -80,34 +77,38 @@ func loginCmd() *cobra.Command {
 					Password: password,
 					AuthCode: authCode,
 				})
-				if err != nil {
-					if errors.Is(err, appstore.ErrAuthCodeRequired) && !interactive {
-						dependencies.Logger.Log().Msg("2FA code is required; run the command again and supply a code using the `--auth-code` flag")
+				if err == nil {
+					dependencies.Logger.Log().
+						Str("name", output.Account.Name).
+						Str("email", output.Account.Email).
+						Bool("success", true).
+						Send()
 
-						return nil
-					}
+					return nil
+				}
 
+				if errors.Is(err, appstore.ErrAuthCodeRequired) && !interactive {
+					dependencies.Logger.Log().Msg("2FA code is required; run the command again and supply a code using the `--auth-code` flag")
+
+					return nil
+				}
+
+				prompt, ok := nextAuthCodePrompt(err, interactive, authCodeRequested, authCodeAttempts)
+				if !ok {
 					return err
 				}
 
-				dependencies.Logger.Log().
-					Str("name", output.Account.Name).
-					Str("email", output.Account.Email).
-					Bool("success", true).
-					Send()
+				if errors.Is(err, appstore.ErrAuthCodeRequired) {
+					authCodeRequested = true
+				}
 
-				return nil
-			},
-				retry.LastErrorOnly(true),
-				retry.DelayType(retry.FixedDelay),
-				retry.Delay(time.Millisecond),
-				retry.Attempts(2),
-				retry.RetryIf(func(err error) bool {
-					lastErr = err
+				authCodeAttempts++
 
-					return errors.Is(err, appstore.ErrAuthCodeRequired)
-				}),
-			)
+				authCode, err = readPrompt(prompt, false)
+				if err != nil {
+					return fmt.Errorf("failed to read auth code: %w", err)
+				}
+			}
 		},
 	}
 
@@ -116,6 +117,26 @@ func loginCmd() *cobra.Command {
 	cmd.Flags().StringVar(&authCode, "auth-code", "", "2FA code for the Apple ID")
 
 	return cmd
+}
+
+func nextAuthCodePrompt(err error, interactive, authCodeRequested bool, authCodeAttempts int) (string, bool) {
+	if !interactive || authCodeAttempts >= maxAuthCodeAttempts {
+		return "", false
+	}
+
+	if errors.Is(err, appstore.ErrAuthCodeRequired) {
+		if authCodeRequested {
+			return "invalid 2FA code, please try again: ", true
+		}
+
+		return "enter 2FA code: ", true
+	}
+
+	if errors.Is(err, appstore.ErrInvalidAuthCode) || (authCodeRequested && errors.Is(err, appstore.ErrInvalidCredentials)) {
+		return "invalid 2FA code, please try again: ", true
+	}
+
+	return "", false
 }
 
 // nolint:wrapcheck

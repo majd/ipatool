@@ -32,12 +32,29 @@ func readPrompt(prompt string, masked bool) (string, error) {
 		return readMaskedInput(os.Stdin, os.Stderr)
 	}
 
-	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
-	if err != nil {
-		return "", fmt.Errorf("failed to read input: %w", err)
-	}
+	return readLine(os.Stdin)
+}
 
-	return strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r"), nil
+func readLine(input io.Reader) (string, error) {
+	var (
+		line []byte
+		buf  [1]byte
+	)
+
+	for {
+		n, err := input.Read(buf[:])
+		if n > 0 {
+			if buf[0] == '\n' {
+				return strings.TrimSuffix(string(line), "\r"), nil
+			}
+
+			line = append(line, buf[0])
+		}
+
+		if err != nil {
+			return "", fmt.Errorf("failed to read input: %w", err)
+		}
+	}
 }
 
 func readMaskedInput(input io.Reader, output io.Writer) (string, error) {
