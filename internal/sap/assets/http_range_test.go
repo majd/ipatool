@@ -2,9 +2,11 @@ package assets
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"testing/iotest"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -18,6 +20,43 @@ func (function roundTripFunc) RoundTrip(request *http.Request) (*http.Response, 
 }
 
 var _ = Describe("remote image HTTP requests", func() {
+	DescribeTable("bounds the restore image probe through the response body", func(callerTimeout time.Duration) {
+		ctx := context.Background()
+
+		if callerTimeout > 0 {
+			var cancel context.CancelFunc
+
+			ctx, cancel = context.WithTimeout(ctx, callerTimeout)
+			defer cancel()
+		}
+
+		original := http.DefaultTransport
+		defer func() { http.DefaultTransport = original }()
+
+		http.DefaultTransport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			deadline, ok := request.Context().Deadline()
+			Expect(ok).To(BeTrue())
+			Expect(time.Until(deadline)).To(BeNumerically("<=", 30*time.Second))
+
+			if earlier, ok := ctx.Deadline(); ok {
+				Expect(deadline).To(Equal(earlier))
+			}
+
+			return &http.Response{
+				StatusCode: http.StatusPartialContent,
+				Header:     http.Header{"Content-Range": []string{"bytes 0-0/123"}},
+				Body:       io.NopCloser(iotest.ErrReader(context.DeadlineExceeded)),
+			}, nil
+		})
+
+		_, err := resolveRemoteImage(ctx)
+		Expect(err).To(MatchError(context.DeadlineExceeded))
+		Expect(err).To(MatchError(ContainSubstring("read remote image probe")))
+	},
+		Entry("without a caller deadline", time.Duration(0)),
+		Entry("with an earlier caller deadline", time.Second),
+	)
+
 	It("reads image ranges from a server requiring a browser-compatible user agent", func() {
 		const content = "restore image"
 
