@@ -1,4 +1,4 @@
-//go:build !ios
+//go:build !ios && !linux
 
 package cmd
 

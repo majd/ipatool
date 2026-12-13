@@ -7,10 +7,12 @@ require (
 	github.com/blacktop/go-macho v1.1.282
 	github.com/bodgit/sevenzip v1.6.3
 	github.com/byteness/go-keychain v0.0.0-20191008050251-8e49817e8af4
+	github.com/byteness/go-libsecret v0.0.0-20260108215642-107379d3dee0
 	github.com/byteness/keyring v1.9.0
 	github.com/deploymenttheory/go-macos-pkg v0.3.0
 	github.com/ebitengine/purego v0.10.2
 	github.com/go-compressions/lzfse v0.3.0
+	github.com/godbus/dbus/v5 v5.2.2
 	github.com/juju/persistent-cookiejar v1.0.0
 	github.com/klauspost/compress v1.20.2
 	github.com/majd/go-apfs v1.0.29
@@ -39,7 +41,6 @@ require (
 	github.com/blacktop/go-plist v1.0.2 // indirect
 	github.com/bodgit/plumbing v1.3.0 // indirect
 	github.com/bodgit/windows v1.0.1 // indirect
-	github.com/byteness/go-libsecret v0.0.0-20260108215642-107379d3dee0 // indirect
 	github.com/byteness/percent v0.2.2 // indirect
 	github.com/danieljoos/wincred v1.2.3 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
@@ -50,7 +51,6 @@ require (
 	github.com/frankban/quicktest v1.14.6 // indirect
 	github.com/go-logr/logr v1.4.3 // indirect
 	github.com/gobwas/glob v0.2.3 // indirect
-	github.com/godbus/dbus/v5 v5.2.2 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/jsonschema-go v0.4.3 // indirect
 	github.com/hashicorp/golang-lru/v2 v2.0.7 // indirect
