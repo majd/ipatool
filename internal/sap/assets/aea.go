@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-compressions/lzfse"
 )
@@ -42,7 +43,10 @@ const (
 	aeaDecodedSegmentCacheCount = 64
 	maxAEAAuthDataSize          = 1 << 20
 	maxFCSKeySize               = 64 << 10
+	fcsKeyRetryDelay            = 250 * time.Millisecond
 )
+
+var fcsKeyRetryWait = waitForRetry
 
 type aeaHeader struct {
 	Magic                    [4]byte
@@ -261,28 +265,9 @@ func resolveAEASymmetricKey(ctx context.Context, client *http.Client, metadata m
 		return nil, fmt.Errorf("invalid Apple FCS key URL %q", keyURLData)
 	}
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, keyURL.String(), nil)
+	pemData, err := downloadAppleFCSKey(ctx, client, keyURL.String())
 	if err != nil {
-		return nil, fmt.Errorf("create Apple FCS key request: %w", err)
-	}
-
-	response, err := client.Do(request)
-	if err != nil {
-		return nil, fmt.Errorf("download Apple FCS key: %w", err)
-	}
-	defer response.Body.Close()
-
-	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download Apple FCS key: server returned %s", response.Status)
-	}
-
-	pemData, err := io.ReadAll(io.LimitReader(response.Body, maxFCSKeySize+1))
-	if err != nil {
-		return nil, fmt.Errorf("read Apple FCS key: %w", err)
-	}
-
-	if len(pemData) > maxFCSKeySize {
-		return nil, errors.New("apple FCS key response is too large")
+		return nil, err
 	}
 
 	block, _ := pem.Decode(pemData)
@@ -341,6 +326,93 @@ func resolveAEASymmetricKey(ctx context.Context, client *http.Client, metadata m
 	}
 
 	return symmetricKey, nil
+}
+
+func downloadAppleFCSKey(ctx context.Context, client *http.Client, keyURL string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("download Apple FCS key: %w", err)
+	}
+
+	var lastErr error
+
+	for attempt := range remoteReadAttempts {
+		if attempt > 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, fmt.Errorf("download Apple FCS key: %w", err)
+			}
+
+			if !fcsKeyRetryWait(ctx, fcsKeyRetryDelay*time.Duration(attempt)) {
+				if err := ctx.Err(); err != nil {
+					return nil, fmt.Errorf("download Apple FCS key: %w", err)
+				}
+
+				return nil, lastErr
+			}
+		}
+
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, keyURL, nil)
+		if err != nil {
+			return nil, fmt.Errorf("create Apple FCS key request: %w", err)
+		}
+
+		request.Header.Set("User-Agent", restoreImageUserAgent)
+
+		response, err := client.Do(request)
+		if err != nil {
+			lastErr = fmt.Errorf("download Apple FCS key: %w", err)
+			if ctx.Err() != nil {
+				return nil, lastErr
+			}
+
+			continue
+		}
+
+		if response.StatusCode != http.StatusOK {
+			_ = response.Body.Close()
+
+			lastErr = fmt.Errorf("download Apple FCS key: server returned %s", response.Status)
+			if !isRetryableFCSKeyStatus(response.StatusCode) {
+				return nil, lastErr
+			}
+
+			continue
+		}
+
+		pemData, err := io.ReadAll(io.LimitReader(response.Body, maxFCSKeySize+1))
+		_ = response.Body.Close()
+		if err != nil {
+			lastErr = fmt.Errorf("read Apple FCS key: %w", err)
+			if ctx.Err() != nil {
+				return nil, lastErr
+			}
+
+			continue
+		}
+
+		if len(pemData) > maxFCSKeySize {
+			return nil, errors.New("apple FCS key response is too large")
+		}
+
+		return pemData, nil
+	}
+
+	return nil, lastErr
+}
+
+func isRetryableFCSKeyStatus(statusCode int) bool {
+	return statusCode == http.StatusTooManyRequests || statusCode/100 == 5
+}
+
+func waitForRetry(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 func (r *aeaReader) indexClusters(offset int64, clusterMAC aeaMAC, root aeaRootHeader, sourceSize int64) error {
