@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"errors"
+
 	"github.com/majd/ipatool/v2/pkg/appstore"
 	"github.com/majd/ipatool/v2/pkg/log"
 	. "github.com/onsi/ginkgo/v2"
@@ -75,20 +77,76 @@ var _ = Describe("Purchase command", func() {
 		Expect(store.purchaseInput.Platform).To(Equal(appstore.PlatformMacOS))
 		Expect(store.purchaseInput.App).To(Equal(appstore.App{ID: 42, BundleID: "com.example.mac"}))
 	})
+
+	It("reuses the account throughout purchase retries", func() {
+		account := appstore.Account{
+			Email:         "user@example.com",
+			Password:      "password",
+			PasswordToken: "expired-token",
+			StoreFront:    "143441",
+		}
+		refreshedAccount := account
+		refreshedAccount.PasswordToken = "refreshed-token"
+		store := &fakePurchaseAppStore{
+			account:        account,
+			loginAccount:   refreshedAccount,
+			purchaseErrors: []error{appstore.ErrPasswordTokenExpired, nil},
+		}
+		previousDependencies := dependencies
+		DeferCleanup(func() { dependencies = previousDependencies })
+		dependencies.Logger = log.NewLogger(log.Args{})
+
+		cmd := purchaseCmdWithAppStore(func() appstore.AppStore { return store })
+		cmd.SetArgs([]string{"--bundle-identifier", "com.example.app"})
+
+		Expect(cmd.Execute()).To(Succeed())
+		Expect(store.accountInfoCalls).To(Equal(1))
+		Expect(store.loginInputs).To(Equal([]appstore.LoginInput{{Email: account.Email, Password: account.Password}}))
+		Expect(store.lookupInputs).To(HaveLen(2))
+		Expect(store.lookupInputs[0].Account).To(Equal(account))
+		Expect(store.lookupInputs[1].Account).To(Equal(refreshedAccount))
+		Expect(store.purchaseInputs).To(HaveLen(2))
+		Expect(store.purchaseInputs[0].Account).To(Equal(account))
+		Expect(store.purchaseInputs[1].Account).To(Equal(refreshedAccount))
+	})
+
+	It("returns an account read error before attempting a purchase", func() {
+		store := &fakePurchaseAppStore{accountInfoError: errors.New("account unavailable")}
+		cmd := purchaseCmdWithAppStore(func() appstore.AppStore { return store })
+		cmd.SetArgs([]string{"--app-id", "42"})
+
+		Expect(cmd.Execute()).To(MatchError(store.accountInfoError))
+		Expect(store.accountInfoCalls).To(Equal(1))
+		Expect(store.loginInputs).To(BeEmpty())
+		Expect(store.lookupInputs).To(BeEmpty())
+		Expect(store.purchaseInputs).To(BeEmpty())
+	})
 })
 
 type fakePurchaseAppStore struct {
-	lookupCalls   int
-	lookupInput   appstore.LookupInput
-	purchaseInput appstore.PurchaseInput
+	account          appstore.Account
+	accountInfoCalls int
+	accountInfoError error
+	loginAccount     appstore.Account
+	loginInputs      []appstore.LoginInput
+	lookupCalls      int
+	lookupInput      appstore.LookupInput
+	lookupInputs     []appstore.LookupInput
+	purchaseErrors   []error
+	purchaseInput    appstore.PurchaseInput
+	purchaseInputs   []appstore.PurchaseInput
 }
 
-func (*fakePurchaseAppStore) Login(input appstore.LoginInput) (appstore.LoginOutput, error) {
-	return appstore.LoginOutput{}, nil
+func (f *fakePurchaseAppStore) Login(input appstore.LoginInput) (appstore.LoginOutput, error) {
+	f.loginInputs = append(f.loginInputs, input)
+
+	return appstore.LoginOutput{Account: f.loginAccount}, nil
 }
 
-func (*fakePurchaseAppStore) AccountInfo() (appstore.AccountInfoOutput, error) {
-	return appstore.AccountInfoOutput{Account: appstore.Account{StoreFront: "143441"}}, nil
+func (f *fakePurchaseAppStore) AccountInfo() (appstore.AccountInfoOutput, error) {
+	f.accountInfoCalls++
+
+	return appstore.AccountInfoOutput{Account: f.account}, f.accountInfoError
 }
 
 func (*fakePurchaseAppStore) Revoke() error { return nil }
@@ -96,6 +154,7 @@ func (*fakePurchaseAppStore) Revoke() error { return nil }
 func (f *fakePurchaseAppStore) Lookup(input appstore.LookupInput) (appstore.LookupOutput, error) {
 	f.lookupCalls++
 	f.lookupInput = input
+	f.lookupInputs = append(f.lookupInputs, input)
 
 	return appstore.LookupOutput{App: appstore.App{ID: 42, BundleID: input.BundleID}}, nil
 }
@@ -110,6 +169,13 @@ func (*fakePurchaseAppStore) OwnedApps(input appstore.OwnedAppsInput) (appstore.
 
 func (f *fakePurchaseAppStore) Purchase(input appstore.PurchaseInput) error {
 	f.purchaseInput = input
+	f.purchaseInputs = append(f.purchaseInputs, input)
+
+	index := len(f.purchaseInputs) - 1
+
+	if index < len(f.purchaseErrors) && f.purchaseErrors[index] != nil {
+		return f.purchaseErrors[index]
+	}
 
 	return nil
 }

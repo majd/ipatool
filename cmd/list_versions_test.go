@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"errors"
+
 	"github.com/majd/ipatool/v2/pkg/appstore"
 	"github.com/majd/ipatool/v2/pkg/log"
 	. "github.com/onsi/ginkgo/v2"
@@ -35,26 +37,101 @@ var _ = Describe("List Versions command", func() {
 		cmd.SetArgs([]string{"-i", "42", "--platform", "unknown"})
 		Expect(cmd.Execute()).To(MatchError(`invalid platform "unknown"`))
 	})
+
+	It("reuses the account throughout list-versions retries", func() {
+		account := appstore.Account{
+			Email:         "user@example.com",
+			Password:      "password",
+			PasswordToken: "expired-token",
+			StoreFront:    "143441",
+		}
+		refreshedAccount := account
+		refreshedAccount.PasswordToken = "refreshed-token"
+		store := &fakeListVersionsAppStore{
+			account:            account,
+			loginAccount:       refreshedAccount,
+			listVersionsErrors: []error{appstore.ErrPasswordTokenExpired, nil},
+		}
+		previous := dependencies
+		DeferCleanup(func() { dependencies = previous })
+		dependencies.AppStore = store
+		dependencies.Logger = log.NewLogger(log.Args{})
+
+		cmd := ListVersionsCmd()
+		cmd.SetArgs([]string{"-b", "com.example.app"})
+
+		Expect(cmd.Execute()).To(Succeed())
+		Expect(store.accountInfoCalls).To(Equal(1))
+		Expect(store.loginInputs).To(Equal([]appstore.LoginInput{{Email: account.Email, Password: account.Password}}))
+		Expect(store.lookupInputs).To(HaveLen(2))
+		Expect(store.lookupInputs[0].Account).To(Equal(account))
+		Expect(store.lookupInputs[1].Account).To(Equal(refreshedAccount))
+		Expect(store.listVersionsInputs).To(HaveLen(2))
+		Expect(store.listVersionsInputs[0].Account).To(Equal(account))
+		Expect(store.listVersionsInputs[1].Account).To(Equal(refreshedAccount))
+	})
+
+	It("returns an account read error before listing versions", func() {
+		store := &fakeListVersionsAppStore{accountInfoError: errors.New("account unavailable")}
+		previous := dependencies
+		DeferCleanup(func() { dependencies = previous })
+		dependencies.AppStore = store
+
+		cmd := ListVersionsCmd()
+		cmd.SetArgs([]string{"-i", "42"})
+
+		Expect(cmd.Execute()).To(MatchError(store.accountInfoError))
+		Expect(store.accountInfoCalls).To(Equal(1))
+		Expect(store.loginInputs).To(BeEmpty())
+		Expect(store.lookupInputs).To(BeEmpty())
+		Expect(store.listVersionsInputs).To(BeEmpty())
+	})
 })
 
 type fakeListVersionsAppStore struct {
 	appstore.AppStore
-	input        appstore.ListVersionsInput
-	lookupInput  appstore.LookupInput
-	lookupCalled bool
+	account            appstore.Account
+	accountInfoCalls   int
+	accountInfoError   error
+	loginAccount       appstore.Account
+	loginInputs        []appstore.LoginInput
+	input              appstore.ListVersionsInput
+	listVersionsErrors []error
+	listVersionsInputs []appstore.ListVersionsInput
+	lookupInput        appstore.LookupInput
+	lookupInputs       []appstore.LookupInput
+	lookupCalled       bool
 }
 
-func (*fakeListVersionsAppStore) AccountInfo() (appstore.AccountInfoOutput, error) {
-	return appstore.AccountInfoOutput{}, nil
+func (s *fakeListVersionsAppStore) Login(input appstore.LoginInput) (appstore.LoginOutput, error) {
+	s.loginInputs = append(s.loginInputs, input)
+
+	return appstore.LoginOutput{Account: s.loginAccount}, nil
 }
+
+func (s *fakeListVersionsAppStore) AccountInfo() (appstore.AccountInfoOutput, error) {
+	s.accountInfoCalls++
+
+	return appstore.AccountInfoOutput{Account: s.account}, s.accountInfoError
+}
+
 func (s *fakeListVersionsAppStore) Lookup(input appstore.LookupInput) (appstore.LookupOutput, error) {
 	s.lookupCalled = true
 	s.lookupInput = input
+	s.lookupInputs = append(s.lookupInputs, input)
 
 	return appstore.LookupOutput{App: appstore.App{ID: 42, BundleID: input.BundleID}}, nil
 }
+
 func (s *fakeListVersionsAppStore) ListVersions(input appstore.ListVersionsInput) (appstore.ListVersionsOutput, error) {
 	s.input = input
+	s.listVersionsInputs = append(s.listVersionsInputs, input)
+
+	index := len(s.listVersionsInputs) - 1
+
+	if index < len(s.listVersionsErrors) && s.listVersionsErrors[index] != nil {
+		return appstore.ListVersionsOutput{}, s.listVersionsErrors[index]
+	}
 
 	return appstore.ListVersionsOutput{ExternalVersionIdentifiers: []string{"123"}}, nil
 }
