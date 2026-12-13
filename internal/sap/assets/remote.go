@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 const (
@@ -31,7 +32,8 @@ var frameworkImagePaths = []string{
 }
 
 func resolveRemoteImage(ctx context.Context) (Bundle, error) {
-	client := &http.Client{}
+	// Bound each request, including body reads, while allowing the full extraction to take minutes.
+	client := &http.Client{Timeout: 30 * time.Second}
 	remote, err := openRemoteFile(ctx, client)
 	if err != nil {
 		return Bundle{}, fmt.Errorf("resolve macOS %s (%s) frameworks: %w", macOSVersion, macOSBuild, err)
