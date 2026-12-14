@@ -3,6 +3,7 @@ package appstore
 import (
 	"encoding/json"
 	"errors"
+	gohttp "net/http"
 	"net/url"
 	"strings"
 
@@ -151,6 +152,29 @@ var _ = Describe("Automatic purchase terms acceptance", func() {
 		}
 		Expect(errors.Is(store.Purchase(input), ErrPasswordTokenExpired)).To(BeTrue())
 	}, Entry("retrieving terms", false), Entry("accepting terms", true))
+
+	DescribeTable("requests a session refresh on HTTP 401 without a login error key", func(atAcceptance bool, stage string) {
+		purchases.EXPECT().Send(gomock.Any()).Return(blocked, nil)
+		expectBag()
+		if atAcceptance {
+			termClient.EXPECT().Send(gomock.Any()).Return(info, nil)
+		}
+		termClient.EXPECT().Send(gomock.Any()).Return(http.Result[termsResult]{StatusCode: gohttp.StatusUnauthorized}, nil)
+
+		err := store.Purchase(input)
+		Expect(err).To(MatchError(ErrPasswordTokenExpired))
+		Expect(err.Error()).To(ContainSubstring(stage))
+		Expect(err.Error()).To(ContainSubstring("HTTP 401"))
+	}, Entry("retrieving terms", false, "retrieve current terms"), Entry("accepting terms", true, "submit terms acceptance"))
+
+	It("does not refresh the session for an unrelated terms failure", func() {
+		purchases.EXPECT().Send(gomock.Any()).Return(blocked, nil)
+		expectBag()
+		termClient.EXPECT().Send(gomock.Any()).Return(http.Result[termsResult]{StatusCode: gohttp.StatusForbidden}, nil)
+		err := store.Purchase(input)
+		Expect(err).To(MatchError(ContainSubstring("403")))
+		Expect(errors.Is(err, ErrPasswordTokenExpired)).To(BeFalse())
+	})
 
 	DescribeTable("does not act on unrelated or invalid purchase actions", func(kind, document, endpoint string) {
 		blocked.Data.Action.Kind = kind

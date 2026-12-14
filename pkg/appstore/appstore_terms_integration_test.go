@@ -22,7 +22,7 @@ import (
 )
 
 var _ = Describe("Terms purchase continuation through the framework", func() {
-	DescribeTable("handles the gzip terms action and requires server-confirmed acceptance", func(confirm bool) {
+	DescribeTable("handles the gzip terms action and requires server-confirmed acceptance", func(confirm bool, acceptanceStatus int) {
 		ctx := context.Background()
 		bundle, err := assets.Load(ctx)
 		Expect(err).NotTo(HaveOccurred())
@@ -65,6 +65,9 @@ var _ = Describe("Terms purchase continuation through the framework", func() {
 			case "/account/terms/info":
 				response = []byte(`{"status":0,"termsVersionId":290461,"latestTermsVersionId":290462}`)
 			case "/account/terms":
+				if acceptanceStatus == gohttp.StatusUnauthorized {
+					return &gohttp.Response{StatusCode: acceptanceStatus, Header: headers, Body: gohttp.NoBody}, nil
+				}
 				var data map[string]json.RawMessage
 				if json.Unmarshal(body, &data) == nil && string(data["id"]) == `"123456"` && string(data["accepted"]) == "290462" {
 					accepted = confirm
@@ -85,7 +88,11 @@ var _ = Describe("Terms purchase continuation through the framework", func() {
 			termsClient:    http.NewClient[termsResult](http.Args{Executor: &termsEmulatorExecutor{image: bundle.AppleMediaServices, prepared: prepared, operation: "request", transport: transport}}),
 		}
 		err = store.Purchase(PurchaseInput{Account: Account{DirectoryServicesID: "123456", PasswordToken: "fixture-token", StoreFront: "143462-1,34", Pod: "45"}, App: App{ID: 1234}})
-		if confirm {
+		if acceptanceStatus == gohttp.StatusUnauthorized {
+			Expect(err).To(MatchError(ErrPasswordTokenExpired))
+			Expect(exchanges).To(HaveLen(3))
+			Expect(purchaseCount).To(Equal(1))
+		} else if confirm {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(exchanges).To(HaveLen(4))
 			Expect(purchaseCount).To(Equal(2))
@@ -113,7 +120,11 @@ var _ = Describe("Terms purchase continuation through the framework", func() {
 				Expect(last[key]).To(Equal(first[key]))
 			}
 		}
-	}, Entry("confirmed acceptance", true), Entry("unconfirmed acceptance", false))
+	},
+		Entry("confirmed acceptance", true, gohttp.StatusOK),
+		Entry("unconfirmed acceptance", false, gohttp.StatusOK),
+		Entry("empty HTTP 401 during acceptance", false, gohttp.StatusUnauthorized),
+	)
 })
 
 type termsEmulatorExecutor struct {

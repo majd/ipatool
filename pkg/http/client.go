@@ -190,7 +190,7 @@ func (c *client[R]) handleJSONResponse(res *http.Response) (Result[R], error) {
 
 	err = json.Unmarshal(body, &data)
 	if err != nil {
-		return Result[R]{}, fmt.Errorf("failed to unmarshal json: %w", err)
+		return Result[R]{StatusCode: res.StatusCode}, fmt.Errorf("failed to unmarshal json: %w", err)
 	}
 
 	return Result[R]{

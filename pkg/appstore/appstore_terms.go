@@ -55,16 +55,12 @@ func (t *appstore) acceptPurchaseTerms(acc Account, guid string) error {
 	query.Set("termsType", "MZStore.NewTermsAndConditionsStatement")
 	infoURL.RawQuery = query.Encode()
 
-	info, err := t.termsClient.Send(termsRequest(acc, infoURL.String(), http.MethodGET, nil))
+	info, err := t.sendTermsRequest(acc, infoURL.String(), http.MethodGET, nil)
 	if err != nil {
 		return fmt.Errorf("failed to retrieve current terms: %w", err)
 	}
 
-	if err = checkTermsResponse(info); err != nil {
-		return err
-	}
-
-	version, err := termsVersion(info.Data)
+	version, err := termsVersion(info)
 	if err != nil {
 		return err
 	}
@@ -76,16 +72,12 @@ func (t *appstore) acceptPurchaseTerms(acc Account, guid string) error {
 		return fmt.Errorf("failed to encode terms acceptance: %w", err)
 	}
 
-	accepted, err := t.termsClient.Send(termsRequest(acc, checkURL.String(), http.MethodPOST, &http.RawPayload{Content: body}))
+	accepted, err := t.sendTermsRequest(acc, checkURL.String(), http.MethodPOST, &http.RawPayload{Content: body})
 	if err != nil {
 		return fmt.Errorf("failed to submit terms acceptance: %w", err)
 	}
 
-	if err = checkTermsResponse(accepted); err != nil {
-		return err
-	}
-
-	if !accepted.Data.IsCurrent {
+	if !accepted.IsCurrent {
 		return errors.New("apple did not confirm acceptance of the current terms")
 	}
 
@@ -111,24 +103,34 @@ func termsVersion(result termsResult) (json.RawMessage, error) {
 	return version, nil
 }
 
-func checkTermsResponse(response http.Result[termsResult]) error {
+func (t *appstore) sendTermsRequest(acc Account, endpoint, method string, payload http.Payload) (termsResult, error) {
+	response, err := t.termsClient.Send(termsRequest(acc, endpoint, method, payload))
+	// A 401 can arrive without a JSON body or a TermsCheckLoginRequired key.
+	if response.StatusCode == gohttp.StatusUnauthorized {
+		return termsResult{}, fmt.Errorf("%w (HTTP %d)", ErrPasswordTokenExpired, response.StatusCode)
+	}
+
+	if err != nil {
+		return termsResult{}, fmt.Errorf("terms request failed: %w", err)
+	}
+
 	if response.Data.ErrorMessageKey == "MZFinance.TermsCheckLoginRequired" {
-		return ErrPasswordTokenExpired
+		return termsResult{}, ErrPasswordTokenExpired
 	}
 
 	if response.StatusCode != gohttp.StatusOK {
-		return fmt.Errorf("unexpected terms response status: %d", response.StatusCode)
+		return termsResult{}, fmt.Errorf("unexpected terms response status: %d", response.StatusCode)
 	}
 
 	if response.Data.Status == nil {
-		return errors.New("apple returned a terms response without a status")
+		return termsResult{}, errors.New("apple returned a terms response without a status")
 	}
 
 	if *response.Data.Status != 0 {
-		return fmt.Errorf("apple terms request failed with status %d", *response.Data.Status)
+		return termsResult{}, fmt.Errorf("apple terms request failed with status %d", *response.Data.Status)
 	}
 
-	return nil
+	return response.Data, nil
 }
 
 func termsRequest(acc Account, endpoint, method string, payload http.Payload) http.Request {
