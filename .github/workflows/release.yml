@@ -92,7 +92,8 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
           - arch: amd64
-            runner: ubuntu-latest
+            # Keep cgo's native toolchain on baseline x86-64.
+            runner: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -103,6 +104,11 @@ jobs:
         env:
           GOARCH: ${{ matrix.arch }}
           VERSION: ${{ needs.get_version.outputs.version }}
+      - name: Check x86-64 compatibility
+        if: matrix.arch == 'amd64'
+        run: go test -count=1 -tags=release .
+        env:
+          IPATOOL_BINARY: ipatool-${{ needs.get_version.outputs.version }}-linux-amd64
       - uses: actions/upload-artifact@v4
         with:
           name: ipatool-${{ needs.get_version.outputs.version }}-linux-${{ matrix.arch }}
