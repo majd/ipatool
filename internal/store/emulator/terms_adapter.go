@@ -15,7 +15,7 @@ func (r *Runtime) installTermsActionAdapter() {
 	const selector = "handleGotoURL:taskInfo:gotoType:accountURL:tidContinue:retryOnSuccess:"
 
 	implementation := r.lookup(class, selector, true)
-	block := r.hostBlock(func() {
+	block := r.persistentHostBlock(func() {
 		if !terms.IsPageURL(r.String(r.arg(2))) {
 			arguments := make([]uint64, 8)
 			for index := range arguments {

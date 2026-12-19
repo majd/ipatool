@@ -14,7 +14,7 @@ func (r *Runtime) configuredPurchaseEncoder(info, bag uint64) (uint64, error) {
 		r.classes[className] = &Class{Name: className, Address: address, Super: base.Name, Size: base.Size, Ivars: map[string]uint64{}}
 		r.classNames[address] = className
 		implementation := r.lookup("AMSURLRequestEncoder", selector, false)
-		block := r.hostBlock(func() {
+		block := r.persistentHostBlock(func() {
 			receiver, request, parameters := r.arg(0), r.arg(2), r.arg(3)
 			r.delegateCall(receiver, "setAnisetteType:", []uint64{0}, func() {
 				r.delegateCall(receiver, "setMescalType:", []uint64{0}, func() {
