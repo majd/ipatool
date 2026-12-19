@@ -18,7 +18,7 @@ func (r *Runtime) interactiveDelegate() uint64 {
 		for index, selector := range []string{"AMSURLSession:task:handleAuthenticateRequest:completion:", "AMSURLSession:task:handleDialogRequest:completion:"} {
 			code := int64(index + 1)
 			method := selector
-			block := r.hostBlock(func() {
+			block := r.persistentHostBlock(func() {
 				completion := r.arg(5)
 				failure := r.New("NSError", map[string]uint64{"domain": r.New("NSString", "IPAToolStoreInteraction"), "code": r.New("NSNumber", code), "userInfo": r.New("NSDictionary", map[string]uint64{})})
 				r.callback(completion, []uint64{0, failure}, func() { r.set(0) })

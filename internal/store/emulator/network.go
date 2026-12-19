@@ -31,6 +31,20 @@ func (r *Runtime) hostBlock(fn func()) uint64 {
 
 	return block
 }
+
+// persistentHostBlock registers a stateless host-backed Objective-C method
+// implementation whose callback survives ResetForReuse along with its class.
+func (r *Runtime) persistentHostBlock(fn func()) uint64 {
+	block := r.hostBlock(fn)
+
+	if r.persistentCallbacks == nil {
+		r.persistentCallbacks = map[uint64]func(){}
+	}
+
+	r.persistentCallbacks[r.read64(block+16)] = fn
+
+	return block
+}
 func (r *Runtime) importValue(value any) uint64 {
 	switch v := value.(type) {
 	case nil:

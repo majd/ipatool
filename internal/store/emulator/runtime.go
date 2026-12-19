@@ -69,6 +69,7 @@ type Runtime struct {
 	steps                       uint64
 	timers                      []timer
 	callbacks                   map[uint64]func()
+	persistentCallbacks         map[uint64]func()
 	pending                     []uint64
 	hardwareID                  []byte
 	engine                      *unicorn.Engine
@@ -627,6 +628,15 @@ func (r *Runtime) ResetForReuse() {
 	r.currentQueue = 0
 	r.selectedQueue = 0
 	clear(r.callbacks)
+
+	if len(r.persistentCallbacks) > 0 {
+		if r.callbacks == nil {
+			r.callbacks = map[uint64]func(){}
+		}
+
+		maps.Copy(r.callbacks, r.persistentCallbacks)
+	}
+
 	clear(r.responseHeaders)
 	clear(r.inflaters)
 	clear(r.tasks)
@@ -646,6 +656,7 @@ func (r *Runtime) Close() error {
 	// Guest objects live for one request. Release their host references on close.
 	clear(r.objects)
 	clear(r.callbacks)
+	clear(r.persistentCallbacks)
 	clear(r.responseHeaders)
 	clear(r.inflaters)
 	clear(r.preferences)
