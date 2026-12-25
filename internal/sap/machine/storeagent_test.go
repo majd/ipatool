@@ -19,6 +19,19 @@ var _ = Describe("StoreAgent", func() {
 			Expect(storeAgentSessionInit).To(Equal(storeAgentBase + 0x13ac60))
 			Expect(storeAgentDecryptEntry).To(Equal(storeAgentBase + 0x175390))
 			Expect(storeAgentGlobalClose).To(Equal(storeAgentBase + 0x130eb4))
+			Expect(coreFPMaterialReady).To(Equal(coreFPBase + 0x1ca7e8))
+		})
+
+		It("decodes the transient package key and IV", func() {
+			var material [3 * packageBlockSize]byte
+			for index := range packageBlockSize {
+				material[packageBlockSize+index] = byte(index) ^ storeAgentMaterialMask
+				material[2*packageBlockSize+index] = byte(index+packageBlockSize) ^ storeAgentMaterialMask
+			}
+
+			key, iv := decodeStoreAgentPackageMaterial(material[:])
+			Expect(key[:]).To(Equal([]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}))
+			Expect(iv[:]).To(Equal([]byte{16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}))
 		})
 
 		It("adds only the StoreAgent synchronization aliases", func() {
@@ -143,12 +156,21 @@ var _ = Describe("StoreAgent", func() {
 		})
 		Expect(err).NotTo(HaveOccurred())
 
-		agent := &StoreAgent{guest: machine, global: 0x1234, session: 0x5678, closeEntry: closeEntry}
+		agent := &StoreAgent{guest: machine, global: 0x1234, session: 0x5678, closeEntry: closeEntry, hasMaterial: true}
+		agent.packageKey[0] = 0xaa
+		agent.packageIV[0] = 0xbb
+		key, iv, err := agent.PackageDecryptionMaterial()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(key[0]).To(Equal(byte(0xaa)))
+		Expect(iv[0]).To(Equal(byte(0xbb)))
 		Expect(agent.Close()).To(Succeed())
 		Expect(closedContext).To(Equal(uint64(0x1234)))
 		Expect(agent.global).To(BeZero())
 		Expect(agent.session).To(BeZero())
 		Expect(agent.guest).To(BeNil())
+		Expect(agent.packageKey).To(BeZero())
+		Expect(agent.packageIV).To(BeZero())
+		Expect(agent.hasMaterial).To(BeFalse())
 		Expect(agent.Close()).To(Succeed())
 	})
 })
