@@ -2,16 +2,12 @@ package appstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"io"
 
 	"github.com/majd/ipatool/v2/internal/sap/assets"
 	"github.com/majd/ipatool/v2/internal/sap/machine"
 )
-
-type storeAgentDecrypter struct {
-	agent *machine.StoreAgent
-}
 
 func defaultMacPackageDecrypterFactory(ctx context.Context, hardwareID, dpInfo []byte) (macPackageDecrypter, error) {
 	bundle, err := assets.LoadStoreAgent(ctx)
@@ -24,22 +20,23 @@ func defaultMacPackageDecrypterFactory(ctx context.Context, hardwareID, dpInfo [
 		return nil, fmt.Errorf("failed to open StoreAgent: %w", err)
 	}
 
-	return &storeAgentDecrypter{agent: agent}, nil
-}
+	key, iv, materialErr := agent.PackageDecryptionMaterial()
+	defer clear(key[:])
+	defer clear(iv[:])
 
-func (d *storeAgentDecrypter) Decrypt(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {
-	written, err := d.agent.Decrypt(ctx, dst, src)
+	closeErr := agent.Close()
+	if materialErr != nil {
+		return nil, errors.Join(fmt.Errorf("failed to read StoreAgent package material: %w", materialErr), closeErr)
+	}
+
+	if closeErr != nil {
+		return nil, fmt.Errorf("failed to close StoreAgent after deriving package material: %w", closeErr)
+	}
+
+	decrypter, err := newNativeMacPackageDecrypter(key, iv)
 	if err != nil {
-		return written, fmt.Errorf("failed to decrypt with StoreAgent: %w", err)
+		return nil, fmt.Errorf("failed to initialize native package decrypter: %w", err)
 	}
 
-	return written, nil
-}
-
-func (d *storeAgentDecrypter) Close() error {
-	if err := d.agent.Close(); err != nil {
-		return fmt.Errorf("failed to close StoreAgent: %w", err)
-	}
-
-	return nil
+	return decrypter, nil
 }

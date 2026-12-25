@@ -2,12 +2,14 @@ package machine
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"sync"
 
 	"github.com/majd/ipatool/v2/internal/sap/assets"
+	"github.com/majd/ipatool/v2/internal/sap/unicorn"
 )
 
 const (
@@ -17,8 +19,11 @@ const (
 	storeAgentSessionInit  = storeAgentBase + 0x13ac60
 	storeAgentDecryptEntry = storeAgentBase + 0x175390
 	storeAgentGlobalClose  = storeAgentBase + 0x130eb4
+	coreFPMaterialReady    = coreFPBase + 0x1ca7e8
 	storeAgentChunkSize    = 0x8000
 	storeAgentSCInfoPath   = "/Users/Shared/SC Info"
+	storeAgentMaterialMask = byte(0xed)
+	packageBlockSize       = 16
 )
 
 var storeAgentZeroReturnAliases = []string{
@@ -36,6 +41,9 @@ type StoreAgent struct {
 	session      uint64
 	decryptEntry uint64
 	closeEntry   uint64
+	packageKey   [packageBlockSize]byte
+	packageIV    [packageBlockSize]byte
+	hasMaterial  bool
 	closed       bool
 }
 
@@ -171,6 +179,61 @@ func (s *StoreAgent) initializeSession(globalContext uint32, dpInfo []byte) (uin
 		return 0, err
 	}
 
+	var (
+		key        [packageBlockSize]byte
+		iv         [packageBlockSize]byte
+		captureErr error
+		captured   bool
+	)
+
+	defer func() {
+		clear(key[:])
+		clear(iv[:])
+	}()
+
+	// The verified CoreFP image briefly exposes the decoded package key and IV
+	// in a four-block work buffer. Capture that material before CoreFP re-encodes
+	// and stores it in the session. Bulk package decryption then runs natively.
+	materialHook, err := s.guest.engine.AddCodeHook(coreFPMaterialReady, coreFPMaterialReady, func(_ uint64, _ uint32) {
+		if captured || captureErr != nil {
+			return
+		}
+
+		objectAddress, hookErr := s.guest.engine.RegRead(unicorn.RegX0 + 19)
+		if hookErr != nil {
+			captureErr = fmt.Errorf("read StoreAgent material object: %w", hookErr)
+
+			return
+		}
+
+		var pointerBytes [8]byte
+		if hookErr := s.guest.engine.MemReadInto(pointerBytes[:], objectAddress+0x20); hookErr != nil {
+			captureErr = fmt.Errorf("read StoreAgent material pointer: %w", hookErr)
+
+			return
+		}
+
+		materialAddress := binary.LittleEndian.Uint64(pointerBytes[:])
+
+		var material [3 * packageBlockSize]byte
+
+		if hookErr := s.guest.engine.MemReadInto(material[:], materialAddress); hookErr != nil {
+			clear(material[:])
+
+			captureErr = fmt.Errorf("read StoreAgent package material: %w", hookErr)
+
+			return
+		}
+
+		key, iv = decodeStoreAgentPackageMaterial(material[:])
+		clear(material[:])
+
+		captured = true
+	})
+	if err != nil {
+		return 0, fmt.Errorf("capture StoreAgent package material: %w", err)
+	}
+
 	status, err := s.guest.invoke(
 		storeAgentSessionInit,
 		uint64(globalContext),
@@ -178,12 +241,27 @@ func (s *StoreAgent) initializeSession(globalContext uint32, dpInfo []byte) (uin
 		uint64(len(dpInfo)),
 		sessionField,
 	)
+
+	hookCloseErr := materialHook.Close()
+
 	if err != nil {
-		return 0, fmt.Errorf("initialize StoreAgent session: %w", err)
+		return 0, errors.Join(fmt.Errorf("initialize StoreAgent session: %w", err), hookCloseErr)
+	}
+
+	if hookCloseErr != nil {
+		return 0, fmt.Errorf("close StoreAgent material capture: %w", hookCloseErr)
 	}
 
 	if int32(status) != 0 {
 		return 0, fmt.Errorf("StoreAgent session initialization returned %d", int32(status))
+	}
+
+	if captureErr != nil {
+		return 0, captureErr
+	}
+
+	if !captured {
+		return 0, errors.New("StoreAgent session did not expose package material")
 	}
 
 	session, err := s.guest.readUint64(sessionField)
@@ -195,7 +273,45 @@ func (s *StoreAgent) initializeSession(globalContext uint32, dpInfo []byte) (uin
 		return 0, errors.New("StoreAgent session initialization returned a null session")
 	}
 
+	s.packageKey = key
+	s.packageIV = iv
+	s.hasMaterial = true
+
 	return session, nil
+}
+
+func decodeStoreAgentPackageMaterial(material []byte) ([packageBlockSize]byte, [packageBlockSize]byte) {
+	var key [packageBlockSize]byte
+
+	var iv [packageBlockSize]byte
+
+	for index := range packageBlockSize {
+		key[index] = material[packageBlockSize+index] ^ storeAgentMaterialMask
+		iv[index] = material[2*packageBlockSize+index] ^ storeAgentMaterialMask
+	}
+
+	return key, iv
+}
+
+// PackageDecryptionMaterial returns copies of the AES-128 key and initial CBC
+// vector derived for this StoreAgent session.
+func (s *StoreAgent) PackageDecryptionMaterial() ([packageBlockSize]byte, [packageBlockSize]byte, error) {
+	if s == nil {
+		return [packageBlockSize]byte{}, [packageBlockSize]byte{}, errors.New("StoreAgent is nil")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed {
+		return [packageBlockSize]byte{}, [packageBlockSize]byte{}, errors.New("StoreAgent is closed")
+	}
+
+	if !s.hasMaterial {
+		return [packageBlockSize]byte{}, [packageBlockSize]byte{}, errors.New("StoreAgent package material is unavailable")
+	}
+
+	return s.packageKey, s.packageIV, nil
 }
 
 func (s *StoreAgent) Decrypt(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {
@@ -310,6 +426,9 @@ func (s *StoreAgent) Close() error {
 	}
 
 	s.closed = true
+	clear(s.packageKey[:])
+	clear(s.packageIV[:])
+	s.hasMaterial = false
 
 	var errs []error
 
