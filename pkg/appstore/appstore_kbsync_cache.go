@@ -6,23 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sync"
 )
 
 // Version the key when the pinned StoreAgent profile or cache format changes.
 const kbsyncCacheKey = "kbsync-v1"
 
+// Cache a single account/device pair, separately from Account so the blob is
+// neither exposed in account output nor overwritten by a token refresh.
 type kbsyncCacheEntry struct {
 	DSID uint64 `json:"dsid"`
 	GUID string `json:"guid"`
 	Data string `json:"data"`
-}
-
-// Cache a single account/device pair, separately from Account so the blob is
-// neither exposed in account output nor overwritten by a token refresh.
-type kbsyncCache struct {
-	mu    sync.Mutex
-	entry kbsyncCacheEntry
 }
 
 func (t *appstore) generateKBSync(ctx context.Context, hardwareID []byte, dsid uint64) (string, error) {
@@ -54,10 +48,13 @@ func (t *appstore) generateKBSync(ctx context.Context, hardwareID []byte, dsid u
 func (t *appstore) storeKBSync(dsid uint64, guid, data string) {
 	entry := kbsyncCacheEntry{DSID: dsid, GUID: guid, Data: data}
 
-	t.kbsyncCache.mu.Lock()
-	defer t.kbsyncCache.mu.Unlock()
+	unlock, err := t.lockAuthState(context.Background())
+	if err != nil {
+		return
+	}
+	defer unlock()
 
-	t.kbsyncCache.entry = entry
+	t.kbsyncCache = entry
 	if t.keychain != nil {
 		// Cache storage is best effort: an unavailable keychain must not turn
 		// successful generation into a failed download.
@@ -68,10 +65,13 @@ func (t *appstore) storeKBSync(dsid uint64, guid, data string) {
 }
 
 func (t *appstore) cachedKBSync(dsid uint64, guid string) string {
-	t.kbsyncCache.mu.Lock()
-	defer t.kbsyncCache.mu.Unlock()
+	unlock, err := t.lockAuthState(context.Background())
+	if err != nil {
+		return ""
+	}
+	defer unlock()
 
-	entry := t.kbsyncCache.entry
+	entry := t.kbsyncCache
 	if entry.DSID == dsid && entry.GUID == guid && entry.Data != "" {
 		return entry.Data
 	}
@@ -95,18 +95,21 @@ func (t *appstore) cachedKBSync(dsid uint64, guid string) string {
 		return ""
 	}
 
-	t.kbsyncCache.entry = entry
+	t.kbsyncCache = entry
 
 	return entry.Data
 }
 
 func (t *appstore) invalidateKBSync(dsid uint64, guid, data string) {
-	t.kbsyncCache.mu.Lock()
-	defer t.kbsyncCache.mu.Unlock()
+	unlock, err := t.lockAuthState(context.Background())
+	if err != nil {
+		return
+	}
+	defer unlock()
 
 	rejected := kbsyncCacheEntry{DSID: dsid, GUID: guid, Data: data}
-	if t.kbsyncCache.entry == rejected {
-		t.kbsyncCache.entry = kbsyncCacheEntry{}
+	if t.kbsyncCache == rejected {
+		t.kbsyncCache = kbsyncCacheEntry{}
 	}
 
 	if t.keychain == nil {

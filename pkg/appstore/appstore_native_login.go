@@ -13,13 +13,16 @@ import (
 const anisetteKeychainKey = "anisette-v4"
 
 func (t *appstore) nativeLogin(input LoginInput) (LoginOutput, error) {
-	t.authStateMu.Lock()
-	defer t.authStateMu.Unlock()
-	t.resetStoreAMDSessionLocked()
-	if len(t.anisetteState) == 0 && t.keychain != nil {
-		t.anisetteState, _ = t.keychain.Get(anisetteKeychainKey)
-	}
 	ctx := context.Background()
+	unlock, err := t.lockAuthState(ctx)
+	if err != nil {
+		return LoginOutput{}, err
+	}
+	defer unlock()
+	t.resetStoreAMDSessionLocked()
+	if err := t.loadAnisetteStateLocked(); err != nil {
+		return LoginOutput{}, err
+	}
 	macAddress, err := t.machine.MacAddress()
 	if err != nil {
 		return LoginOutput{}, fmt.Errorf("get Store machine identity: %w", err)
@@ -51,9 +54,6 @@ func (t *appstore) nativeLogin(input LoginInput) (LoginOutput, error) {
 	headers, state, err := storeauth.AnisetteHeaders(ctx, t.authHTTP, t.anisetteState)
 	if err != nil {
 		return LoginOutput{}, fmt.Errorf("prepare Apple authentication: %w", err)
-	}
-	if t.keychain == nil {
-		return LoginOutput{}, errors.New("keychain is not configured")
 	}
 	if err = t.keychain.Set(anisetteKeychainKey, state); err != nil {
 		return LoginOutput{}, fmt.Errorf("save Apple authentication state: %w", err)

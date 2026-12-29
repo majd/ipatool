@@ -50,7 +50,7 @@ type appstore struct {
 	termsClient            http.Client[termsResult]
 	downloadClient         http.Client[downloadResult]
 	kbsyncGenerator        kbsyncGenerator
-	kbsyncCache            kbsyncCache
+	kbsyncCache            kbsyncCacheEntry
 	platformClient         http.Client[platformVersionLookupResult]
 	storefrontClient       http.Client[[]byte]
 	storefrontBagClient    http.Client[storefrontBagResult]
@@ -68,10 +68,10 @@ type appstore struct {
 	authBackend            *store.Backend
 	authHTTP               *gohttp.Client
 	authStateMu            sync.Mutex
+	stateDirectory         string
 	anisetteState          []byte
-	anisetteLoaded         bool
 	authenticationHeaders  gohttp.Header
-	amdSession             *storeauth.StoreAMDSession
+	amdSession             amdSession
 	amdWarmup              *amdWarmupState
 	bagMu                  sync.Mutex
 	cachedBags             map[string]urlBag
@@ -83,6 +83,9 @@ type Args struct {
 	OperatingSystem     operatingsystem.OperatingSystem
 	Machine             machine.Machine
 	ActionSignerFactory ActionSignerFactory
+	// StateDirectory coordinates authentication updates across processes sharing a keychain.
+	// Leave it empty for a process-local keychain.
+	StateDirectory string
 }
 
 // NewAppStore creates a client using the compiled Store profile.
@@ -106,6 +109,7 @@ func NewAppStore(args Args) AppStore {
 
 	return &appstore{
 		keychain:            args.Keychain,
+		stateDirectory:      args.StateDirectory,
 		loginClient:         http.NewClient[loginResult](http.Args{CookieJar: args.CookieJar, Authentication: true, Executor: backend.Client("authenticate")}),
 		searchClient:        http.NewClient[searchResult](clientArgs),
 		purchaseClient:      http.NewClient[purchaseResult](http.Args{CookieJar: args.CookieJar, Executor: backend.Client("purchase")}),
