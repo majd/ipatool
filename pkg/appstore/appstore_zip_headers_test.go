@@ -120,6 +120,11 @@ var _ = Describe("AppStore (ZIP local metadata)", func() {
 	})
 })
 
+// CreateRaw ignores Modified and writes the DOS date and time fields directly.
+func setRawZIPTimestamp(header *zip.FileHeader, date, clock uint16) {
+	header.ModifiedDate, header.ModifiedTime = date, clock //nolint:staticcheck
+}
+
 // Build distinct local/central metadata without using the production helper.
 func timestampZIP(local, central []byte) []byte {
 	var output bytes.Buffer
@@ -128,13 +133,12 @@ func timestampZIP(local, central []byte) []byte {
 	header := &zip.FileHeader{
 		Name:               "Payload/Test.app/_CodeSignature/CodeResources",
 		Method:             zip.Store,
-		ModifiedDate:       0x5cea,
-		ModifiedTime:       0x874d,
 		Extra:              local,
 		CRC32:              crc32.ChecksumIEEE(payload),
 		CompressedSize64:   uint64(len(payload)),
 		UncompressedSize64: uint64(len(payload)),
 	}
+	setRawZIPTimestamp(header, 0x5cea, 0x874d)
 	entry, err := writer.CreateRaw(header)
 	Expect(err).ToNot(HaveOccurred())
 	_, err = entry.Write(payload)

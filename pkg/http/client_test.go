@@ -7,6 +7,7 @@ import (
 	"io"
 	gohttp "net/http"
 	"net/http/httptest"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -44,6 +45,36 @@ var _ = Describe("Typed response client", func() {
 		Entry("plist", ResponseFormatXML, `<plist><dict><key>foo</key><string>bar</string></dict></plist>`),
 		Entry("Document", ResponseFormatXML, `<Document><dict><key>foo</key><string>bar</string></dict></Document>`),
 		Entry("nested Document", ResponseFormatXML, `<Document><Protocol><plist><dict><key>foo</key><string>bar</string></dict></plist></Protocol></Document>`),
+	)
+	DescribeTable("reports readable non-plist responses", func(status int, body, snippet string) {
+		client := NewClient[result](Args{Executor: testExecutor{send: func(Request, []byte) (*gohttp.Response, error) {
+			res := response(body)
+			res.StatusCode = status
+
+			return res, nil
+		}}})
+		_, err := client.Send(Request{ResponseFormat: ResponseFormatXML})
+		var unexpected *UnexpectedResponseError
+		Expect(errors.As(err, &unexpected)).To(BeTrue())
+		Expect(unexpected.StatusCode).To(Equal(status))
+		Expect(unexpected.Snippet).To(Equal(snippet))
+		if snippet != "" {
+			Expect(err.Error()).To(HaveSuffix(": " + snippet))
+		}
+	},
+		Entry("gateway page with embedded CSS and JavaScript", gohttp.StatusBadGateway,
+			`<html><head><title>Apple</title><STYLE type="text/css">
+				body { font-family: Helvetica; }`+strings.Repeat(".section { margin-top: 1em; }", 10)+`
+			</STYLE></head><body><!-- a > b --><script>if (a < b) reload()</script>
+			<h1>Bad Gateway</h1><p>Wait &amp; try again.</p></body></html>`,
+			"Bad Gateway Wait & try again."),
+		Entry("title without body text", gohttp.StatusServiceUnavailable,
+			`<title>Service Unavailable</title><style>body { color: red; }</style>`, "Service Unavailable"),
+		Entry("only styles", gohttp.StatusInternalServerError, `<style>body { color: red; }</style>`, "Internal Server Error"),
+		Entry("long message with a multibyte character at the limit", gohttp.StatusBadGateway,
+			"<p>"+strings.Repeat("a", 199)+"&eacute; retry</p>", strings.Repeat("a", 199)+"…"),
+		Entry("empty server error", gohttp.StatusInternalServerError, "", ""),
+		Entry("plain text", gohttp.StatusBadGateway, "  Please\n  try again  ", "Please try again"),
 	)
 	It("preserves raw bytes and response headers", func() {
 		client := NewClient[[]byte](Args{Executor: testExecutor{send: func(Request, []byte) (*gohttp.Response, error) {
