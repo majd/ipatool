@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/net/html"
 	"howett.net/plist"
 )
 
@@ -31,7 +32,6 @@ var (
 	documentXMLPattern = regexp.MustCompile(`(?is)<Document\b[^>]*>(.*)</Document>`)
 	plistXMLPattern    = regexp.MustCompile(`(?is)<plist\b[^>]*>.*?</plist>`)
 	dictXMLPattern     = regexp.MustCompile(`(?is)<dict\b[^>]*>.*</dict>`)
-	htmlTagPattern     = regexp.MustCompile(`(?is)<[^>]*>`)
 )
 
 //go:generate go run go.uber.org/mock/mockgen -source=client.go -destination=client_mock.go -package=http
@@ -237,6 +237,10 @@ func (c *client[R]) handleXMLResponse(res *http.Response) (Result[R], error) {
 		}
 
 		snippet := bodySnippet(body)
+		// Redownload distinguishes an empty HTTP 500 from an error page.
+		if snippet == "" && res.StatusCode >= http.StatusInternalServerError && len(bytes.TrimSpace(body)) > 0 {
+			snippet = http.StatusText(res.StatusCode)
+		}
 
 		return Result[R]{}, &UnexpectedResponseError{
 			StatusCode: res.StatusCode,
@@ -338,15 +342,57 @@ func looksLikePropertyList(body []byte) bool {
 // body suitable for embedding in an error message. HTML markup is stripped so
 // the underlying message (if any) is readable.
 func bodySnippet(body []byte) string {
-	text := htmlTagPattern.ReplaceAll(body, []byte(" "))
-	snippet := strings.Join(strings.Fields(string(text)), " ")
+	snippet := strings.Join(strings.Fields(responseText(body)), " ")
 
 	const maxLen = 200
 	if len(snippet) > maxLen {
-		snippet = snippet[:maxLen] + "…"
+		snippet = strings.ToValidUTF8(snippet[:maxLen], "") + "…"
 	}
 
 	return snippet
+}
+
+// responseText skips scripts and styles and uses the page title only when
+// there is no other text. The tokenizer handles embedded '<' in these elements.
+func responseText(body []byte) string {
+	if bytes.IndexByte(body, '<') < 0 {
+		return string(body)
+	}
+
+	tokenizer := html.NewTokenizer(bytes.NewReader(body))
+
+	var (
+		text       strings.Builder
+		tag, title string
+	)
+
+	for token := tokenizer.Next(); token != html.ErrorToken; token = tokenizer.Next() {
+		switch token {
+		case html.StartTagToken, html.SelfClosingTagToken:
+			name, _ := tokenizer.TagName()
+			tag = string(name)
+		case html.EndTagToken:
+			tag = ""
+		case html.TextToken:
+			switch tag {
+			case "script", "style":
+				continue
+			case "title":
+				title = string(tokenizer.Text())
+			default:
+				if part := bytes.TrimSpace(tokenizer.Text()); len(part) > 0 {
+					text.Write(part)
+					text.WriteByte(' ')
+				}
+			}
+		}
+	}
+
+	if text.Len() == 0 {
+		return title
+	}
+
+	return text.String()
 }
 
 func extractEmbeddedPlist(body []byte) []byte {

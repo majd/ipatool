@@ -2016,14 +2016,14 @@ func (r *Runtime) formatAt(format string, sp uint64) string {
 					panic(fmt.Sprintf("unknown format object %#x", value))
 				}
 
-				result.WriteString(fmt.Sprint(obj.Value))
+				fmt.Fprint(&result, obj.Value)
 			}
 		case 'd', 'i':
 			result.WriteString(strconv.FormatInt(int64(value), 10))
 		case 'u':
 			result.WriteString(strconv.FormatUint(value, 10))
 		case 'x', 'X', 'p':
-			result.WriteString(fmt.Sprintf("%"+width+string(format[i]), value))
+			fmt.Fprintf(&result, "%"+width+string(format[i]), value)
 		case 's':
 			result.WriteString(r.cstring(value))
 		default:

@@ -36,17 +36,17 @@ var _ = Describe("AppStore (ZIP streaming framing)", func() {
 			By("creating an archive with the requested source framing")
 			var source bytes.Buffer
 			sourceWriter := zip.NewWriter(&source)
-			writer, err := sourceWriter.CreateRaw(&zip.FileHeader{
+			header := &zip.FileHeader{
 				Name:               name,
 				Method:             method,
 				Flags:              sourceFlags,
 				CRC32:              crc32.ChecksumIEEE(payload),
 				CompressedSize64:   uint64(len(raw)),
 				UncompressedSize64: uint64(len(payload)),
-				ModifiedDate:       0x5821,
-				ModifiedTime:       0x1234,
 				ExternalAttrs:      0x81a40000,
-			})
+			}
+			setRawZIPTimestamp(header, 0x5821, 0x1234)
+			writer, err := sourceWriter.CreateRaw(header)
 			Expect(err).ToNot(HaveOccurred())
 			_, err = writer.Write(raw)
 			Expect(err).ToNot(HaveOccurred())
