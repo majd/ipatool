@@ -116,7 +116,7 @@ var _ = Describe("AppStore (Download)", func() {
 		func(state []byte) {
 			as.(*appstore).authBackend = store.New(nil, nil)
 			mockMachine.EXPECT().MacAddress().Return("00:11:22:33:44:55", nil)
-			mockKeychain.EXPECT().Get(anisetteKeychainKey).Return(state, nil)
+			mockKeychain.EXPECT().Get(anisetteKeychainKey).Return(state, nil).Times(2)
 
 			_, err := as.Download(DownloadInput{App: App{ID: 1641486558}})
 			Expect(err).To(MatchError("failed to send http request: generate Store AMD proof: store AMD state is not provisioned; run 'ipatool auth login' to authenticate"))

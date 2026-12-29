@@ -111,6 +111,7 @@ func initWithCommand(cmd *cobra.Command) {
 	dependencies.CookieJar = newCookieJar(stateDirectory)
 	dependencies.Keychain = newKeychain(stateDirectory, interactive)
 	dependencies.AppStore = appstore.NewAppStore(appstore.Args{
+		StateDirectory:  stateDirectory,
 		CookieJar:       dependencies.CookieJar,
 		OperatingSystem: dependencies.OS,
 		Keychain:        dependencies.Keychain,

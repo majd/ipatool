@@ -1,6 +1,7 @@
 package appstore
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,14 +53,17 @@ func purchaseStorefrontCorrection(result purchaseResult, current string) string 
 
 func (t *appstore) saveAccountStorefront(dsid, storefront string) error {
 	// Serialize with native login so a correction cannot overwrite fresh tokens.
-	t.authStateMu.Lock()
-	defer t.authStateMu.Unlock()
+	unlock, err := t.lockAuthState(context.Background())
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	if t.keychain == nil || dsid == "" {
 		return errors.New("saved account is required for storefront recovery")
 	}
 
-	info, err := t.AccountInfo()
+	info, err := t.accountInfoLocked()
 	if err != nil {
 		return err
 	}
@@ -90,7 +94,7 @@ func (t *appstore) loginStorefront(result http.Result[loginResult], dsid string)
 	// The request-storefront header is an echo, not an account-country update.
 	// Keep a saved storefront for the same DSID when refreshing credentials.
 	if t.keychain != nil {
-		info, err := t.AccountInfo()
+		info, err := t.accountInfoLocked()
 		if err != nil && !errors.Is(err, keyring.ErrKeyNotFound) && !errors.Is(err, fs.ErrNotExist) {
 			return "", err
 		}
