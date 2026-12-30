@@ -192,6 +192,7 @@ func (t *appstore) Download(input DownloadInput) (DownloadOutput, error) {
 		return DownloadOutput{}, fmt.Errorf("failed to download artwork: %w", artworkErr)
 	}
 
+	item.Metadata = item.metadataForApp(input.App)
 	if err := t.applyPatchesWithSinfs(item, input.Account, tmpPath, destination, artwork, input.ApplySinfs); err != nil {
 		return DownloadOutput{}, fmt.Errorf("failed to apply patches: %w", err)
 	}
@@ -289,6 +290,7 @@ type downloadItemResult struct {
 	HashMD5             string                 `plist:"md5,omitempty"`
 	URL                 string                 `plist:"URL,omitempty"`
 	Sinfs               []Sinf                 `plist:"sinfs,omitempty"`
+	PurchaseDate        any                    `plist:"purchaseDate,omitempty"`
 	Metadata            map[string]interface{} `plist:"metadata,omitempty"`
 }
 
@@ -560,15 +562,12 @@ func (t *appstore) applyPatchesWithSinfs(item downloadItemResult, acc Account, s
 }
 
 func (t *appstore) writeMetadata(metadata map[string]interface{}, acc Account, zip *zip.Writer) error {
-	metadata["apple-id"] = acc.Email
-	metadata["userName"] = acc.Email
-
 	metadataFile, err := zip.Create("iTunesMetadata.plist")
 	if err != nil {
 		return fmt.Errorf("failed to create file: %w", err)
 	}
 
-	data, err := plist.Marshal(metadata, plist.BinaryFormat)
+	data, err := plist.Marshal(metadataWithAccount(metadata, acc), plist.BinaryFormat)
 	if err != nil {
 		return fmt.Errorf("failed to marshal data: %w", err)
 	}

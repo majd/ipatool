@@ -754,6 +754,189 @@ var _ = Describe("AppStore (Download)", func() {
 		})
 	})
 
+	When("writing IPA purchase metadata", func() {
+		const downloadInfoKey = "com.apple.iTunesStore.downloadInfo"
+
+		account := Account{
+			Email:               "buyer@example.com",
+			DirectoryServicesID: "12345678901",
+			StoreFront:          "143441-1,29",
+			Name:                "Example Buyer",
+		}
+
+		downloadMetadata := func(item map[string]any, input DownloadInput) map[string]any {
+			server, _, _ := testIPAServer(testIPA("1.0", nil, time.Time{}))
+			defer server.Close()
+
+			item["URL"] = server.URL
+			response, err := plist.Marshal(map[string]any{"songList": []any{item}}, plist.XMLFormat)
+			Expect(err).NotTo(HaveOccurred())
+			var result downloadResult
+			_, err = plist.Unmarshal(response, &result)
+			Expect(err).NotTo(HaveOccurred())
+
+			mockMachine.EXPECT().MacAddress().Return("00:11:22:33:44:55", nil)
+			mockDownloadClient.EXPECT().Send(gomock.Any()).Return(http.Result[downloadResult]{
+				StatusCode: gohttp.StatusOK, Data: result,
+			}, nil)
+
+			store := as.(*appstore)
+			store.httpClient = newDownloadTestClient()
+			store.os = operatingsystem.New()
+			input.OutputPath = filepath.Join(GinkgoT().TempDir(), "app.ipa")
+			input.Platform = PlatformIPhone
+			input.ApplySinfs = true
+			out, err := store.Download(input)
+			Expect(err).NotTo(HaveOccurred())
+
+			archive, err := zip.OpenReader(out.DestinationPath)
+			Expect(err).NotTo(HaveOccurred())
+			defer archive.Close()
+
+			data, err := fs.ReadFile(archive, "iTunesMetadata.plist")
+			Expect(err).NotTo(HaveOccurred())
+			var metadata map[string]any
+			format, err := plist.Unmarshal(data, &metadata)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(format).To(Equal(plist.BinaryFormat))
+
+			return metadata
+		}
+
+		DescribeTable("writes the alternate DSID from the saved login into the IPA account info", func(field, expected string) {
+			var result loginResult
+			Expect(http.DecodePropertyList([]byte(`<plist version="1.0"><dict>
+				<key>dsPersonId</key><string>12345678901</string>
+				`+field+`
+				<key>passwordToken</key><string>fixture</string>
+			</dict></plist>`), &result)).To(Succeed())
+			mockLoginClient.EXPECT().Send(gomock.Any()).Return(http.Result[loginResult]{
+				StatusCode: gohttp.StatusOK,
+				Headers:    map[string]string{HTTPHeaderStoreFront: account.StoreFront},
+				Data:       result,
+			}, nil)
+
+			store := as.(*appstore)
+			store.keychain = &storefrontTestKeychain{}
+			loggedIn, err := store.login(account.Email, "fixture", "", "001122334455", testAuthEndpoint, &stubActionSigner{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(loggedIn.AltDSID).To(Equal(expected))
+			saved, err := store.AccountInfo()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(saved.Account.AltDSID).To(Equal(expected))
+
+			metadata := downloadMetadata(map[string]any{}, DownloadInput{Account: saved.Account, App: App{ID: 42}})
+			info := metadata[downloadInfoKey].(map[string]any)
+			Expect(info["accountInfo"]).To(HaveKeyWithValue("DSPersonID", uint64(12345678901)))
+			Expect(metadata).NotTo(HaveKey("AltDSID"))
+			if expected == "" {
+				Expect(info["accountInfo"]).NotTo(HaveKey("AltDSID"))
+			} else {
+				Expect(info["accountInfo"]).To(HaveKeyWithValue("AltDSID", expected))
+			}
+		},
+			Entry("string", "<key>altDsPersonId</key><string>synthetic-alt-id</string>", "synthetic-alt-id"),
+			Entry("absent", "", ""),
+			Entry("blank", "<key>altDsPersonId</key><string>  </string>", ""),
+			Entry("non-string", "<key>altDsPersonId</key><integer>1234</integer>", ""),
+		)
+
+		It("records the purchaser when the Store only returns app metadata", func() {
+			metadata := downloadMetadata(map[string]any{
+				"metadata": map[string]any{"itemId": "6789012345", "bundleShortVersionString": "1.0"},
+			}, DownloadInput{Account: account, App: App{ID: 6789012345}})
+
+			Expect(metadata).To(HaveKeyWithValue("bundleShortVersionString", "1.0"))
+			Expect(metadata).To(HaveKeyWithValue("apple-id", account.Email))
+			Expect(metadata).To(HaveKeyWithValue("userName", account.Email))
+			Expect(metadata[downloadInfoKey]).To(Equal(map[string]any{
+				"accountInfo": map[string]any{
+					"AppleID":           account.Email,
+					"UserName":          account.Email,
+					"AccountStoreFront": account.StoreFront,
+					"DSPersonID":        uint64(12345678901),
+					"DownloaderID":      uint64(12345678901),
+					"PurchaserID":       uint64(12345678901),
+				},
+			}))
+			Expect(metadata).To(HaveKeyWithValue("appleId", account.Email))
+			Expect(metadata).To(HaveKeyWithValue("DSPersonID", uint64(12345678901)))
+			Expect(metadata).To(HaveKeyWithValue("downloader-id", uint64(12345678901)))
+			Expect(metadata).To(HaveKeyWithValue("purchaser-id", uint64(12345678901)))
+			Expect(metadata).To(HaveKeyWithValue("itemId", uint64(6789012345)))
+			Expect(metadata).NotTo(HaveKey("purchaseDate"))
+		})
+
+		It("keeps the purchase date returned alongside the item metadata", func() {
+			metadata := downloadMetadata(map[string]any{
+				"metadata":     map[string]any{"itemId": uint64(42)},
+				"purchaseDate": "2023-01-02T03:04:05Z",
+			}, DownloadInput{Account: account, App: App{ID: 42}})
+
+			Expect(metadata).To(HaveKeyWithValue("purchaseDate", time.Date(2023, 1, 2, 3, 4, 5, 0, time.UTC)))
+			Expect(metadata[downloadInfoKey]).To(HaveKeyWithValue("purchaseDate", "2023-01-02T03:04:05Z"))
+		})
+
+		It("preserves purchaser and family information provided by the Store", func() {
+			downloader := account
+			downloader.AltDSID = "downloader-alt-id"
+			metadata := downloadMetadata(map[string]any{
+				"metadata": map[string]any{
+					"appleId":       "owner@example.com",
+					"downloader-id": uint64(77),
+					downloadInfoKey: map[string]any{
+						"accountInfo":  map[string]any{"PurchaserID": uint64(42), "FamilyID": uint64(99), "AltDSID": "owner-alt-id"},
+						"purchaseDate": "2023-01-02T03:04:05Z",
+						"source":       "store",
+					},
+				},
+			}, DownloadInput{Account: downloader})
+
+			Expect(metadata).To(HaveKeyWithValue("appleId", "owner@example.com"))
+			Expect(metadata).To(HaveKeyWithValue("purchaser-id", uint64(42)))
+			Expect(metadata).To(HaveKeyWithValue("downloader-id", uint64(77)))
+			info := metadata[downloadInfoKey].(map[string]any)
+			Expect(info).To(HaveKeyWithValue("source", "store"))
+			Expect(info).To(HaveKeyWithValue("purchaseDate", "2023-01-02T03:04:05Z"))
+			Expect(info["accountInfo"]).To(HaveKeyWithValue("AppleID", "owner@example.com"))
+			Expect(info["accountInfo"]).To(HaveKeyWithValue("AltDSID", "owner-alt-id"))
+			Expect(info["accountInfo"]).To(HaveKeyWithValue("PurchaserID", uint64(42)))
+			Expect(info["accountInfo"]).To(HaveKeyWithValue("DownloaderID", uint64(77)))
+			Expect(info["accountInfo"]).To(HaveKeyWithValue("FamilyID", uint64(99)))
+		})
+
+		It("keeps the original purchase date and account on a redownload", func() {
+			purchased := time.Date(2023, 1, 2, 3, 4, 5, 0, time.UTC)
+			metadata := downloadMetadata(map[string]any{
+				"metadata":     map[string]any{"apple-id": "original@example.com", "purchaseDate": purchased},
+				"purchaseDate": "2024-01-02T03:04:05Z",
+			}, DownloadInput{Account: account})
+
+			Expect(metadata).To(HaveKeyWithValue("apple-id", "original@example.com"))
+			Expect(metadata).To(HaveKeyWithValue("purchaseDate", purchased))
+			Expect(metadata[downloadInfoKey]).To(HaveKeyWithValue("purchaseDate", "2023-01-02T03:04:05Z"))
+		})
+
+		It("uses the app ID and known purchase date when the item has no metadata", func() {
+			purchased := time.Date(2023, 1, 2, 3, 4, 5, 0, time.UTC)
+			metadata := downloadMetadata(map[string]any{}, DownloadInput{
+				App:     App{ID: 6789012345, PurchaseDate: purchased},
+				Account: Account{Email: "buyer@example.com", DirectoryServicesID: "invalid"},
+			})
+
+			Expect(metadata).To(HaveKeyWithValue("itemId", uint64(6789012345)))
+			Expect(metadata).To(HaveKeyWithValue("purchaseDate", purchased))
+			Expect(metadata).NotTo(HaveKey("DSPersonID"))
+			Expect(metadata).NotTo(HaveKey("purchaser-id"))
+			Expect(metadata).NotTo(HaveKey("downloader-id"))
+			info := metadata[downloadInfoKey].(map[string]any)
+			Expect(info).To(HaveKeyWithValue("purchaseDate", "2023-01-02T03:04:05Z"))
+			Expect(info["accountInfo"]).To(Equal(map[string]any{
+				"AppleID": "buyer@example.com", "UserName": "buyer@example.com",
+			}))
+		})
+	})
+
 	DescribeTable("validates explicit or catalog-resolved platforms before replacing the output",
 		func(platform Platform, versionID string, fallback string, supportedPlatform string, succeeds bool) {
 			tempDir := GinkgoT().TempDir()

@@ -200,6 +200,7 @@ type loginResult struct {
 	Account             loginAccountResult `plist:"accountInfo,omitempty"`
 	Dialog              loginDialogResult  `plist:"dialog,omitempty"`
 	DirectoryServicesID string             `plist:"dsPersonId,omitempty"`
+	AltDSID             any                `plist:"altDsPersonId,omitempty" json:"-"`
 	PasswordToken       string             `plist:"passwordToken,omitempty"`
 }
 
@@ -282,11 +283,14 @@ func (t *appstore) login(email, password, authCode, guid, endpoint string, signe
 		accountEmail = email
 	}
 
+	// Apple accepts only strings for this optional identifier.
+	altDSID, _ := res.Data.AltDSID.(string)
 	acc := Account{
 		Name:                strings.Join([]string{addr.FirstName, addr.LastName}, " "),
 		Email:               accountEmail,
 		PasswordToken:       res.Data.PasswordToken,
 		DirectoryServicesID: directoryServicesID,
+		AltDSID:             strings.TrimSpace(altDSID),
 		StoreFront:          sf,
 		Password:            password,
 		Pod:                 pod,
